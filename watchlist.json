@@ -1,0 +1,16 @@
+{
+  "funds": [
+    {
+      "fund_code": "110011",
+      "name": "易方达中小盘/蓝筹示例组合",
+      "equity_ratio": 0.90,
+      "holdings": [
+        {"code": "sh600519", "name": "贵州茅台", "weight": 0.095},
+        {"code": "sz000858", "name": "五粮液", "weight": 0.088},
+        {"code": "sz000568", "name": "泸州老窖", "weight": 0.082},
+        {"code": "sh600036", "name": "招商银行", "weight": 0.075},
+        {"code": "sz300750", "name": "宁德时代", "weight": 0.068}
+      ]
+    }
+  ]
+}
