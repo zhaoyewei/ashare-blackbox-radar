@@ -2,14 +2,93 @@
   "funds": [
     {
       "fund_code": "110011",
-      "name": "易方达中小盘/蓝筹示例组合",
+      "name": "易方达优质精选(A+H成长)",
+      "style": "A+H均衡",
       "equity_ratio": 0.90,
       "holdings": [
-        {"code": "sh600519", "name": "贵州茅台", "weight": 0.095},
-        {"code": "sz000858", "name": "五粮液", "weight": 0.088},
-        {"code": "sz000568", "name": "泸州老窖", "weight": 0.082},
-        {"code": "sh600036", "name": "招商银行", "weight": 0.075},
-        {"code": "sz300750", "name": "宁德时代", "weight": 0.068}
+        {"code": "hk00883", "name": "中国海洋石油", "weight": 0.0955},
+        {"code": "hk01179", "name": "华住集团-S", "weight": 0.0935},
+        {"code": "hk00700", "name": "腾讯控股", "weight": 0.0835},
+        {"code": "hk09988", "name": "阿里巴巴-W", "weight": 0.0821},
+        {"code": "sh600519", "name": "贵州茅台", "weight": 0.0692}
+      ]
+    },
+    {
+      "fund_code": "005827",
+      "name": "易方达蓝筹精选(A+H价值)",
+      "style": "价值蓝筹",
+      "equity_ratio": 0.90,
+      "holdings": [
+        {"code": "sh600519", "name": "贵州茅台", "weight": 0.0637},
+        {"code": "hk00883", "name": "中国海洋石油", "weight": 0.0622},
+        {"code": "hk00700", "name": "腾讯控股", "weight": 0.0606},
+        {"code": "hk09987", "name": "百胜中国", "weight": 0.0571},
+        {"code": "sz000568", "name": "泸州老窖", "weight": 0.0458}
+      ]
+    },
+    {
+      "fund_code": "003095",
+      "name": "中欧医疗健康(医药赛道)",
+      "style": "医药健康",
+      "equity_ratio": 0.92,
+      "holdings": [
+        {"code": "sh603259", "name": "药明康德", "weight": 0.1015},
+        {"code": "sz300759", "name": "康龙化成", "weight": 0.1006},
+        {"code": "sz002821", "name": "凯莱英", "weight": 0.0983},
+        {"code": "sz002422", "name": "科伦药业", "weight": 0.0909},
+        {"code": "sh600276", "name": "恒瑞医药", "weight": 0.0816}
+      ]
+    },
+    {
+      "fund_code": "001938",
+      "name": "中欧时代先锋(科技制造)",
+      "style": "科技制造",
+      "equity_ratio": 0.90,
+      "holdings": [
+        {"code": "sz002714", "name": "牧原股份", "weight": 0.0682},
+        {"code": "sh601138", "name": "工业富联", "weight": 0.0669},
+        {"code": "sh600309", "name": "万华化学", "weight": 0.0639},
+        {"code": "sz300502", "name": "新易盛", "weight": 0.0578},
+        {"code": "sz300308", "name": "中际旭创", "weight": 0.0517}
+      ]
+    },
+    {
+      "fund_code": "007119",
+      "name": "睿远成长价值(硬科技成长)",
+      "style": "成长制造",
+      "equity_ratio": 0.90,
+      "holdings": [
+        {"code": "sz002475", "name": "立讯精密", "weight": 0.0843},
+        {"code": "sz300502", "name": "新易盛", "weight": 0.0821},
+        {"code": "sz002384", "name": "东山精密", "weight": 0.0783},
+        {"code": "sh688167", "name": "炬光科技", "weight": 0.0780},
+        {"code": "sz300751", "name": "迈为股份", "weight": 0.0695}
+      ]
+    },
+    {
+      "fund_code": "005911",
+      "name": "广发双擎升级(AI算力/芯片)",
+      "style": "AI算力",
+      "equity_ratio": 0.92,
+      "holdings": [
+        {"code": "sz300308", "name": "中际旭创", "weight": 0.0913},
+        {"code": "sz300502", "name": "新易盛", "weight": 0.0880},
+        {"code": "sh688256", "name": "寒武纪", "weight": 0.0811},
+        {"code": "sz002384", "name": "东山精密", "weight": 0.0784},
+        {"code": "sz300661", "name": "圣邦股份", "weight": 0.0738}
+      ]
+    },
+    {
+      "fund_code": "161725",
+      "name": "招商中证白酒(消费龙头)",
+      "style": "消费白酒",
+      "equity_ratio": 0.94,
+      "holdings": [
+        {"code": "sh600519", "name": "贵州茅台", "weight": 0.1854},
+        {"code": "sh600809", "name": "山西汾酒", "weight": 0.1792},
+        {"code": "sz000568", "name": "泸州老窖", "weight": 0.1537},
+        {"code": "sz000858", "name": "五粮液", "weight": 0.0905},
+        {"code": "sz002304", "name": "洋河股份", "weight": 0.0783}
       ]
     }
   ]

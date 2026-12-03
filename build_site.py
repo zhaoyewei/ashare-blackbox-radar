@@ -17,6 +17,7 @@ import json
 import math
 import re
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -42,17 +43,26 @@ CORE_ETFS = [
 OVERSEAS_ETFS = [
     {"code": "hk02823", "name": "安硕A50(2823.HK)", "market": "HK"},
     {"code": "hk03188", "name": "华夏沪深300(3188.HK)", "market": "HK"},
+    {"code": "hk02800", "name": "盈富基金(2800.HK)", "market": "HK"},
+    {"code": "hk03033", "name": "恒生科技ETF(3033.HK)", "market": "HK"},
     {"code": "usASHR", "name": "嘉实沪深300(ASHR)", "market": "US"},
     {"code": "usFXI", "name": "中国大盘股(FXI)", "market": "US"},
     {"code": "usKWEB", "name": "中概互联(KWEB)", "market": "US"},
+    {"code": "usMCHI", "name": "MSCI中国(MCHI)", "market": "US"},
+    {"code": "usYINN", "name": "3倍做多中国(YINN)", "market": "US"},
 ]
 
 BROKER_PROXIES = [
     {"code": "sh000001", "name": "上证指数(沪市总成交)"},
     {"code": "sz399001", "name": "深证成指(深市总成交)"},
     {"code": "sh512880", "name": "证券ETF(512880)"},
+    {"code": "sh512000", "name": "券商ETF(512000)"},
     {"code": "sh600030", "name": "中信证券(600030)"},
     {"code": "sz300059", "name": "东方财富(300059)"},
+    {"code": "sh601211", "name": "国泰海通(601211)"},
+    {"code": "sh601688", "name": "华泰证券(601688)"},
+    {"code": "sh601995", "name": "中金公司(601995)"},
+    {"code": "sh601066", "name": "中信建投(601066)"},
 ]
 
 # 月度低频基线数据（上交所2026年1-10月A股新开户 & 中基协2026年10月私募证券规模，云端无新月报时兜底展示）
@@ -156,7 +166,7 @@ def fetch_tencent_quotes(codes: list[str], timeout: int = 10) -> dict[str, dict[
     return out
 
 
-def fetch_qvix_akshare() -> dict[str, Any]:
+def fetch_qvix_akshare(years: int = 10) -> dict[str, Any]:
     try:
         import akshare as ak  # type: ignore
 
@@ -165,15 +175,17 @@ def fetch_qvix_akshare() -> dict[str, Any]:
             return {"status": "degraded", "message": "QVIX 返回为空", "latest": None, "history": []}
         df = df.dropna(subset=["date", "close"]).copy()
         df["close"] = df["close"].apply(lambda x: _safe_float(x))
-        df = df.dropna(subset=["close"]).sort_values("date")
+        df["date_str"] = df["date"].astype(str)
+        cutoff = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) - dt.timedelta(days=365 * years)).strftime("%Y-%m-%d")
+        df = df.dropna(subset=["close"])
+        df = df[df["date_str"] >= cutoff].sort_values("date_str")
         if df.empty:
             return {"status": "degraded", "message": "QVIX 无有效收盘数据", "latest": None, "history": []}
-        tail = df.tail(30)
-        latest = tail.iloc[-1]
+        latest = df.iloc[-1]
         return {
             "status": "ok",
-            "latest": {"date": str(latest["date"]), "close": round(float(latest["close"]), 2)},
-            "history": [{"date": str(r["date"]), "close": round(float(r["close"]), 2)} for _, r in tail.iterrows()],
+            "latest": {"date": str(latest["date_str"]), "close": round(float(latest["close"]), 2)},
+            "history": [[str(r["date_str"]), round(float(r["close"]), 2)] for _, r in df.iterrows()],
         }
     except Exception as exc:
         return {"status": "degraded", "message": str(exc), "latest": None, "history": []}
@@ -329,23 +341,22 @@ def fetch_etf_scale_and_pulse() -> dict[str, Any]:
         return {"status": "degraded", "message": str(exc), "sse_stat_date": "", "items": []}
 
 
-def fetch_hsgt_postmarket(timeout: int = 10) -> dict[str, Any]:
-    """模块补齐：直接查询东财沪深股通盘后成交总额(仅取最近数日，避免全量翻页)."""
+def fetch_hsgt_postmarket(years: int = 10, timeout: int = 12) -> dict[str, Any]:
+    """模块补齐：直接查询东财沪深股通最新明细与近10年历史每日成交额/停更前净买额."""
     try:
-        url = (
+        latest_url = (
             "https://datacenter-web.eastmoney.com/api/data/v1/get"
             "?reportName=RPT_MUTUAL_DEAL_HISTORY"
-            "&columns=TRADE_DATE,MUTUAL_TYPE,DEAL_AMT,DEAL_NUM,LEAD_STOCKS_NAME,LEAD_STOCKS_CODE,LS_CHANGE_RATE"
+            "&columns=TRADE_DATE,MUTUAL_TYPE,DEAL_AMT,DEAL_NUM,LEAD_STOCKS_NAME"
             "&pageSize=12&pageNumber=1&sortColumns=TRADE_DATE&sortTypes=-1"
             "&filter=(MUTUAL_TYPE%20in%20(%22001%22,%22003%22,%22005%22))"
         )
-        req = urllib.request.Request(url, headers=HEADERS)
+        req = urllib.request.Request(latest_url, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        data_rows = (payload.get("result") or {}).get("data") or []
+            latest_rows = (json.loads(resp.read().decode("utf-8")).get("result") or {}).get("data") or []
 
         def pick(mtype: str) -> dict[str, Any]:
-            matched = [r for r in data_rows if r.get("MUTUAL_TYPE") == mtype and _safe_float(r.get("DEAL_AMT")) is not None]
+            matched = [r for r in latest_rows if r.get("MUTUAL_TYPE") == mtype and _safe_float(r.get("DEAL_AMT")) is not None]
             if not matched:
                 return {}
             cur = matched[0]
@@ -360,18 +371,50 @@ def fetch_hsgt_postmarket(timeout: int = 10) -> dict[str, Any]:
                 "lead_stock": str(cur.get("LEAD_STOCKS_NAME") or ""),
             }
 
+        cutoff = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) - dt.timedelta(days=365 * years)).strftime("%Y-%m-%d")
+        hist_map: dict[str, list[Any]] = {}
+        for page in (1, 2, 3):
+            hist_url = (
+                "https://datacenter-web.eastmoney.com/api/data/v1/get"
+                "?reportName=RPT_MUTUAL_DEAL_HISTORY"
+                "&columns=TRADE_DATE,DEAL_AMT,NET_DEAL_AMT"
+                f"&pageSize=1000&pageNumber={page}&sortColumns=TRADE_DATE&sortTypes=-1"
+                "&filter=(MUTUAL_TYPE=%22005%22)"
+            )
+            with urllib.request.urlopen(urllib.request.Request(hist_url, headers=HEADERS), timeout=timeout) as resp:
+                rows = (json.loads(resp.read().decode("utf-8")).get("result") or {}).get("data") or []
+            if not rows:
+                break
+            reached_cutoff = False
+            for r in rows:
+                d = str(r.get("TRADE_DATE", ""))[:10]
+                if d < cutoff:
+                    reached_cutoff = True
+                    continue
+                deal_amt = _safe_float(r.get("DEAL_AMT"))
+                net_amt = _safe_float(r.get("NET_DEAL_AMT"))
+                hist_map[d] = [
+                    d,
+                    round(deal_amt / 100.0, 2) if deal_amt is not None else None,
+                    round(net_amt / 100.0, 2) if net_amt is not None else None,
+                ]
+            if reached_cutoff:
+                break
+
+        history = [hist_map[k] for k in sorted(hist_map)]
         hgt = pick("001")
         sgt = pick("003")
         north = pick("005")
-        ok = bool(hgt or sgt or north)
+        ok = bool(hgt or sgt or north or history)
         return {
             "status": "ok" if ok else "degraded",
             "hgt_latest": hgt,
             "sgt_latest": sgt,
             "north_latest": north,
+            "history": history,
         }
     except Exception as exc:
-        return {"status": "degraded", "message": str(exc), "hgt_latest": {}, "sgt_latest": {}, "north_latest": {}}
+        return {"status": "degraded", "message": str(exc), "hgt_latest": {}, "sgt_latest": {}, "north_latest": {}, "history": []}
 
 
 def fetch_macro_money_supply() -> dict[str, Any]:
@@ -486,52 +529,132 @@ def fetch_pboc_deposit() -> dict[str, Any]:
     return {"status": "baseline", "source": "静态基线兜底", "baseline_nonbank": baseline}
 
 
-def fetch_etf_rolling_vol(code: str, live_quote: dict[str, Any] | None, timeout: int = 8) -> dict[str, float | None]:
-    """拉取腾讯近30日K线计算20日滚动历史波动率(HV20)与20日滚动Parkinson波动率，弥补QVIX停更/滞后."""
+def fetch_tencent_kline_10y(code: str, live_quote: dict[str, Any] | None = None, years: int = 10, timeout: int = 8) -> list[list[Any]]:
+    """分段拉取腾讯前复权日K线(最长10年), 返回 [[date, open, close, high, low, vol_wan_lots], ...]."""
+    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+    start_str = (now - dt.timedelta(days=365 * years)).strftime("%Y-%m-%d")
+    end_str = now.strftime("%Y-%m-%d")
+    merged: dict[str, list[Any]] = {}
+    for _ in range(5):
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,{start_str},{end_str},640,qfq"
+        try:
+            req = urllib.request.Request(url, headers=HEADERS)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            break
+        node = payload.get("data")
+        if not isinstance(node, dict) or code not in node:
+            break
+        bars = node[code].get("qfqday") or node[code].get("day") or []
+        if not bars:
+            break
+        for b in bars:
+            if len(b) < 6:
+                continue
+            d_str = str(b[0])
+            o, c, h, l = _safe_float(b[1]), _safe_float(b[2]), _safe_float(b[3]), _safe_float(b[4])
+            vol = _safe_float(b[5], 0.0) or 0.0
+            if o and c and h and l and o > 0 and c > 0 and h >= l > 0:
+                merged[d_str] = [d_str, round(o, 4), round(c, 4), round(h, 4), round(l, 4), round(vol / 10000.0, 2)]
+        first_d = str(bars[0][0])
+        if first_d <= start_str or first_d >= end_str or len(bars) < 600:
+            break
+        end_str = first_d
+
+    out = [merged[k] for k in sorted(merged)]
+    if out and live_quote and live_quote.get("price", 0) > 0 and live_quote.get("high", 0) >= live_quote.get("low", 0) > 0:
+        qt_raw = str(live_quote.get("quote_time", ""))
+        if len(qt_raw) >= 8 and qt_raw[:8].isdigit():
+            qt_date = f"{qt_raw[:4]}-{qt_raw[4:6]}-{qt_raw[6:8]}"
+            if out[-1][0] == qt_date:
+                out[-1][2] = round(live_quote["price"], 4)
+                out[-1][3] = round(live_quote["high"], 4)
+                out[-1][4] = round(live_quote["low"], 4)
+    return out
+
+
+def fetch_tencent_minute(code: str, timeout: int = 8) -> dict[str, Any]:
+    """拉取腾讯当日分时数据, 返回 {date, bars: [[hhmm, price, avg_price, delta_amt_wan], ...]}."""
     try:
-        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,,,30,qfq"
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={code}"
         req = urllib.request.Request(url, headers=HEADERS)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        node = (payload.get("data") or {}).get(code) or {}
-        bars = node.get("qfqday") or node.get("day") or []
-        parsed: list[tuple[str, float, float, float]] = []
-        for b in bars:
-            if len(b) < 5:
+        node = ((payload.get("data") or {}).get(code) or {}).get("data") or {}
+        raw_date = str(node.get("date", ""))
+        fmt_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else raw_date
+        lines = node.get("data") or []
+        bars: list[list[Any]] = []
+        prev_amt = 0.0
+        for row in lines:
+            parts = str(row).split()
+            if len(parts) < 4:
                 continue
-            d_str = str(b[0])
-            c = _safe_float(b[2])
-            h = _safe_float(b[3])
-            l = _safe_float(b[4])
-            if c and h and l and c > 0 and h >= l > 0:
-                parsed.append((d_str, c, h, l))
-
-        if parsed and live_quote and live_quote.get("price", 0) > 0 and live_quote.get("high", 0) >= live_quote.get("low", 0) > 0:
-            qt_raw = str(live_quote.get("quote_time", ""))
-            if len(qt_raw) >= 8 and qt_raw[:8].isdigit():
-                qt_date = f"{qt_raw[:4]}-{qt_raw[4:6]}-{qt_raw[6:8]}"
-                if parsed[-1][0] == qt_date:
-                    parsed[-1] = (qt_date, live_quote["price"], live_quote["high"], live_quote["low"])
-
-        hv20 = None
-        closes = [p[1] for p in parsed[-21:]]
-        if len(closes) >= 10:
-            rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes)) if closes[i - 1] > 0]
-            if len(rets) >= 5:
-                mean_r = sum(rets) / len(rets)
-                var_r = sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)
-                hv20 = round(math.sqrt(var_r * 252.0) * 100.0, 2)
-
-        park20 = None
-        hl_bars = parsed[-20:]
-        if len(hl_bars) >= 5:
-            p_vars = [(math.log(p[2] / p[3]) ** 2) / (4.0 * math.log(2.0)) for p in hl_bars if p[2] >= p[3] > 0]
-            if p_vars:
-                park20 = round(math.sqrt(sum(p_vars) / len(p_vars) * 252.0) * 100.0, 2)
-
-        return {"hv20_pct": hv20, "parkinson20_pct": park20}
+            hhmm = f"{parts[0][:2]}:{parts[0][2:4]}" if len(parts[0]) >= 4 else parts[0]
+            price = _safe_float(parts[1])
+            cum_vol = _safe_float(parts[2], 0.0) or 0.0
+            cum_amt = _safe_float(parts[3], 0.0) or 0.0
+            if price is None or price <= 0:
+                continue
+            avg_p = round(cum_amt / (cum_vol * 100.0), 4) if cum_vol > 0 else round(price, 4)
+            delta_wan = round(max(0.0, cum_amt - prev_amt) / 10000.0, 2)
+            prev_amt = cum_amt
+            bars.append([hhmm, round(price, 4), avg_p, delta_wan])
+        return {"date": fmt_date, "bars": bars}
     except Exception:
-        return {"hv20_pct": None, "parkinson20_pct": None}
+        return {"date": "", "bars": []}
+
+
+def fetch_us_etf_10y(symbol: str, years: int = 10) -> list[list[Any]]:
+    """通过 AKShare stock_us_daily 拉取美股 ETF 近10年收盘价 [[date, close], ...]."""
+    try:
+        import akshare as ak  # type: ignore
+
+        clean = symbol[2:] if symbol.startswith("us") else symbol
+        df = ak.stock_us_daily(symbol=clean, adjust="qfq")
+        if df is None or df.empty:
+            return []
+        cutoff = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) - dt.timedelta(days=365 * years)).strftime("%Y-%m-%d")
+        df["d"] = df["date"].astype(str).str[:10]
+        df = df[df["d"] >= cutoff].sort_values("d")
+        out: list[list[Any]] = []
+        for _, r in df.iterrows():
+            c = _safe_float(r["close"])
+            if c and c > 0:
+                out.append([str(r["d"]), round(c, 3)])
+        return out
+    except Exception:
+        return []
+
+
+def compute_rolling_vol_series(bars: list[list[Any]], window: int = 20) -> list[list[Any]]:
+    """从日K线 [[date, o, c, h, l, vol], ...] 计算全历史滚动 HV20 与 Parkinson20 年化波动率."""
+    n = len(bars)
+    if n < window + 1:
+        return []
+    log_rets: list[float] = [0.0] * n
+    park_vars: list[float] = [0.0] * n
+    ln2_4 = 4.0 * math.log(2.0)
+    for i in range(n):
+        c = bars[i][2]
+        h = bars[i][3]
+        l = bars[i][4]
+        if i > 0 and bars[i - 1][2] > 0 and c > 0:
+            log_rets[i] = math.log(c / bars[i - 1][2])
+        if h >= l > 0:
+            park_vars[i] = (math.log(h / l) ** 2) / ln2_4
+
+    out: list[list[Any]] = []
+    for i in range(window, n):
+        r_win = log_rets[i - window + 1 : i + 1]
+        mean_r = sum(r_win) / window
+        var_r = sum((r - mean_r) ** 2 for r in r_win) / (window - 1)
+        hv = round(math.sqrt(var_r * 252.0) * 100.0, 2)
+        p_win = park_vars[i - window + 1 : i + 1]
+        pv = round(math.sqrt(sum(p_win) / window * 252.0) * 100.0, 2)
+        out.append([bars[i][0], hv, pv])
+    return out
 
 
 class _FundHoldingsHTMLParser(HTMLParser):
@@ -681,31 +804,181 @@ def auto_load_fund_holdings(fund_code: str, fallback_holdings: list[dict[str, An
     return fallback_holdings, "watchlist.json本地持仓"
 
 
+def _daily_return_map(bars: list[list[Any]]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for i in range(1, len(bars)):
+        prev_c = bars[i - 1][2]
+        cur_c = bars[i][2]
+        if prev_c > 0 and cur_c > 0:
+            out[bars[i][0]] = (cur_c - prev_c) / prev_c * 100.0
+    return out
+
+
+def _percentile_rank(series: list[float], val: float) -> float | None:
+    if not series:
+        return None
+    le_cnt = sum(1 for x in series if x <= val)
+    return round(le_cnt / len(series) * 100.0, 1)
+
+
+def build_historical_series(
+    etf_klines: dict[str, list[list[Any]]],
+    idx_klines: dict[str, list[list[Any]]],
+    hk_klines: dict[str, list[list[Any]]],
+    sh_bars: list[list[Any]],
+    sz_bars: list[list[Any]],
+    broker_etf_bars: list[list[Any]],
+    live_sentiment_score: float | None,
+    live_date: str,
+) -> dict[str, Any]:
+    """基于10年日K线构建波动率序列、历史情绪代理序列与券商/成交量趋势."""
+    broad_etfs = [e for e in CORE_ETFS if e["category"] == "宽基"]
+
+    # 1. 宽基10年滚动波动率 (HV20 & Parkinson20)
+    vol_by_code: dict[str, list[list[Any]]] = {}
+    vol_date_bucket: dict[str, list[tuple[float, float]]] = {}
+    for e in broad_etfs:
+        bars = etf_klines.get(e["code"]) or []
+        series = compute_rolling_vol_series(bars, window=20)
+        vol_by_code[e["code"]] = series
+        for d, hv, pv in series:
+            vol_date_bucket.setdefault(d, []).append((hv, pv))
+
+    vol_avg: list[list[Any]] = []
+    for d in sorted(vol_date_bucket):
+        items = vol_date_bucket[d]
+        vol_avg.append([
+            d,
+            round(sum(x[0] for x in items) / len(items), 2),
+            round(sum(x[1] for x in items) / len(items), 2),
+        ])
+
+    # 2. 两市成交量 & 证券ETF 10年趋势 + 成交量历史分位数
+    sh_map = {b[0]: b[5] for b in sh_bars}
+    sz_map = {b[0]: b[5] for b in sz_bars}
+    brk_map = {b[0]: b[2] for b in broker_etf_bars}
+    market_dates = sorted(set(sh_map) & set(sz_map))
+    market_history: list[list[Any]] = []
+    tot_vols: list[float] = []
+    for d in market_dates:
+        # 腾讯日K的 vol_wan_lots 单位为万手 -> 转为亿手 (/10000)
+        v_yi_lots = round((sh_map[d] + sz_map[d]) / 10000.0, 2)
+        tot_vols.append(v_yi_lots)
+        market_history.append([d, v_yi_lots, brk_map.get(d)])
+
+    latest_vol = tot_vols[-1] if tot_vols else 0.0
+    vol_pctiles = {
+        "pctile_1y": _percentile_rank(tot_vols[-250:], latest_vol) if tot_vols else None,
+        "pctile_3y": _percentile_rank(tot_vols[-750:], latest_vol) if tot_vols else None,
+        "pctile_10y": _percentile_rank(tot_vols, latest_vol) if tot_vols else None,
+    }
+
+    # 3. 10年日频情绪代理序列 (50% 宽基相对指数差 + 30% 港股中国ETF涨跌 + 20% 成交量相对250日均值)
+    etf_ret_maps = {e["code"]: _daily_return_map(etf_klines.get(e["code"]) or []) for e in broad_etfs}
+    idx_ret_maps = {e["index_code"]: _daily_return_map(idx_klines.get(e["index_code"]) or []) for e in broad_etfs if e["index_code"]}
+    hk_ret_maps = {c: _daily_return_map(bars) for c, bars in hk_klines.items()}
+
+    sentiment_history: list[list[Any]] = []
+    for i, d in enumerate(market_dates):
+        spreads_d = []
+        for e in broad_etfs:
+            er = etf_ret_maps.get(e["code"], {}).get(d)
+            ir = idx_ret_maps.get(e["index_code"], {}).get(d)
+            if er is not None and ir is not None:
+                spreads_d.append((er - ir) * 100.0)
+        hk_d = [m[d] for m in hk_ret_maps.values() if d in m]
+        parts: list[tuple[float, float]] = []
+        avg_sp = round(sum(spreads_d) / len(spreads_d), 1) if spreads_d else None
+        avg_hk = round(sum(hk_d) / len(hk_d), 2) if hk_d else None
+        if avg_sp is not None:
+            parts.append((0.50, max(0.0, min(100.0, 50.0 + avg_sp * 1.5))))
+        if avg_hk is not None:
+            parts.append((0.30, max(0.0, min(100.0, 50.0 + avg_hk * 15.0))))
+        if i >= 20:
+            win = sorted(tot_vols[max(0, i - 250) : i + 1])
+            med = win[len(win) // 2]
+            if med > 0:
+                parts.append((0.20, max(0.0, min(100.0, 50.0 + (tot_vols[i] / med - 1.0) * 50.0))))
+        if parts:
+            tw = sum(w for w, _ in parts)
+            sc = round(sum(w * v for w, v in parts) / tw, 1)
+            sentiment_history.append([d, sc, avg_sp, avg_hk, tot_vols[i]])
+
+    if sentiment_history and live_sentiment_score is not None and sentiment_history[-1][0] == live_date:
+        sentiment_history[-1][1] = live_sentiment_score
+
+    return {
+        "vol_history": {"avg": vol_avg, "by_code": vol_by_code},
+        "market_history": market_history,
+        "vol_pctiles": vol_pctiles,
+        "sentiment_history": sentiment_history,
+    }
+
+
 def collect_data(base_dir: Path) -> dict[str, Any]:
     watchlist_path = base_dir / "watchlist.json"
     funds_cfg = json.loads(watchlist_path.read_text(encoding="utf-8")).get("funds", [])
 
-    resolved_funds = []
-    for f in funds_cfg:
-        holdings, h_src = auto_load_fund_holdings(f["fund_code"], f.get("holdings", []))
-        resolved_funds.append({**f, "holdings": holdings, "holdings_source": h_src})
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fund_futures = [pool.submit(auto_load_fund_holdings, f["fund_code"], f.get("holdings", [])) for f in funds_cfg]
+        resolved_funds = []
+        for f, fut in zip(funds_cfg, fund_futures):
+            holdings, h_src = fut.result()
+            resolved_funds.append({**f, "holdings": holdings, "holdings_source": h_src})
 
-    codes = []
-    for e in CORE_ETFS:
-        codes.append(e["code"])
-        if e["index_code"]:
-            codes.append(e["index_code"])
-    for o in OVERSEAS_ETFS:
-        codes.append(o["code"])
-    for b in BROKER_PROXIES:
-        codes.append(b["code"])
-    for f in resolved_funds:
-        for h in f["holdings"]:
-            codes.append(h["code"])
+        codes = []
+        for e in CORE_ETFS:
+            codes.append(e["code"])
+            if e["index_code"]:
+                codes.append(e["index_code"])
+        for o in OVERSEAS_ETFS:
+            codes.append(o["code"])
+        for b in BROKER_PROXIES:
+            codes.append(b["code"])
+        for f in resolved_funds:
+            for h in f["holdings"]:
+                codes.append(h["code"])
 
-    quotes = fetch_tencent_quotes(codes)
+        quotes = fetch_tencent_quotes(codes)
 
+        # 并行拉取：8只ETF分时与10年K线、6只宽基指数10年K线、沪深/证券ETF10年K线、海外ETF10年历史、及全部扩展模块
+        etf_kline_futs = {e["code"]: pool.submit(fetch_tencent_kline_10y, e["code"], quotes.get(e["code"])) for e in CORE_ETFS}
+        etf_min_futs = {e["code"]: pool.submit(fetch_tencent_minute, e["code"]) for e in CORE_ETFS}
+        idx_kline_futs = {e["index_code"]: pool.submit(fetch_tencent_kline_10y, e["index_code"], quotes.get(e["index_code"])) for e in CORE_ETFS if e["index_code"]}
+        sh_fut = pool.submit(fetch_tencent_kline_10y, "sh000001", quotes.get("sh000001"))
+        sz_fut = pool.submit(fetch_tencent_kline_10y, "sz399001", quotes.get("sz399001"))
+        brk_fut = pool.submit(fetch_tencent_kline_10y, "sh512880", quotes.get("sh512880"))
+        hk_futs = {o["code"]: pool.submit(fetch_tencent_kline_10y, o["code"], quotes.get(o["code"])) for o in OVERSEAS_ETFS if o["market"] == "HK"}
+        us_futs = {o["code"]: pool.submit(fetch_us_etf_10y, o["code"]) for o in OVERSEAS_ETFS if o["market"] == "US" and o["code"] != "usYINN"}
+
+        qvix_fut = pool.submit(fetch_qvix_akshare)
+        margin_fut = pool.submit(fetch_margin_akshare)
+        scale_fut = pool.submit(fetch_etf_scale_and_pulse)
+        hsgt_fut = pool.submit(fetch_hsgt_postmarket)
+        macro_fut = pool.submit(fetch_macro_money_supply)
+        sse_acc_fut = pool.submit(fetch_sse_new_accounts)
+        pboc_fut = pool.submit(fetch_pboc_deposit)
+
+        etf_klines = {c: f.result() for c, f in etf_kline_futs.items()}
+        etf_minutes = {c: f.result() for c, f in etf_min_futs.items()}
+        idx_klines = {c: f.result() for c, f in idx_kline_futs.items()}
+        sh_bars = sh_fut.result()
+        sz_bars = sz_fut.result()
+        broker_etf_bars = brk_fut.result()
+        hk_klines = {c: f.result() for c, f in hk_futs.items()}
+        us_histories = {c: f.result() for c, f in us_futs.items()}
+
+        qvix_res = qvix_fut.result()
+        margin_res = margin_fut.result()
+        scale_res = scale_fut.result()
+        hsgt_res = hsgt_fut.result()
+        macro_res = macro_fut.result()
+        sse_acc_res = sse_acc_fut.result()
+        pboc_res = pboc_fut.result()
+
+    # 构建最新ETF与波动率表
     etf_rows, vol_rows = [], []
+    etf_charts: dict[str, Any] = {}
     broad_turnover, money_turnover = 0.0, 0.0
     spreads = []
 
@@ -713,6 +986,11 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         q = quotes.get(e["code"])
         if not q:
             continue
+        etf_charts[e["code"]] = {
+            "name": e["name"],
+            "minute": etf_minutes.get(e["code"], {"date": "", "bars": []}),
+            "daily": etf_klines.get(e["code"], []),
+        }
         idx_q = quotes.get(e["index_code"]) if e["index_code"] else None
         spread_bps = None
         spread_method = ""
@@ -742,7 +1020,9 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
                     math.log(q["high"] / q["low"]) / math.sqrt(4.0 * math.log(2.0)) * math.sqrt(252.0) * 100.0,
                     2,
                 )
-                roll_vol = fetch_etf_rolling_vol(e["code"], q)
+                roll_series = compute_rolling_vol_series(etf_klines.get(e["code"]) or [], window=20)
+                latest_hv20 = roll_series[-1][1] if roll_series else None
+                latest_park20 = roll_series[-1][2] if roll_series else None
                 vol_rows.append(
                     {
                         "code": e["code"],
@@ -751,8 +1031,8 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
                         "low": q["low"],
                         "amplitude_pct": amp,
                         "parkinson_vol_pct": park,
-                        "hv20_pct": roll_vol["hv20_pct"],
-                        "parkinson20_pct": roll_vol["parkinson20_pct"],
+                        "hv20_pct": latest_hv20,
+                        "parkinson20_pct": latest_park20,
                     }
                 )
         else:
@@ -776,6 +1056,7 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         )
 
     overseas_rows, ov_pcts, hk_pcts, us_pcts = [], [], [], []
+    overseas_history: dict[str, list[list[Any]]] = {}
     for o in OVERSEAS_ETFS:
         q = quotes.get(o["code"])
         if not q:
@@ -784,9 +1065,14 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         if o["market"] == "HK":
             hk_pcts.append(q["pct_chg"])
             session = "港股实时"
+            bars = hk_klines.get(o["code"]) or []
+            if bars:
+                overseas_history[o["code"]] = [[b[0], b[2]] for b in bars]
         else:
             us_pcts.append(q["pct_chg"])
             session = "美股隔夜"
+            if o["code"] in us_histories and us_histories[o["code"]]:
+                overseas_history[o["code"]] = us_histories[o["code"]]
         overseas_rows.append(
             {
                 "code": o["code"],
@@ -799,15 +1085,18 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
             }
         )
 
-    # 上市券商景气度代理：沪深两市实时总成交额 + 券商ETF/龙头
-    sh_amt = quotes.get("sh000001", {}).get("turnover_yi", 0.0)
-    sz_amt = quotes.get("sz399001", {}).get("turnover_yi", 0.0)
+    # 上市券商景气度代理：沪深两市实时总成交额 + 8只券商ETF/龙头
+    sh_amt = round(quotes.get("sh000001", {}).get("turnover_yi", 0.0), 2)
+    sz_amt = round(quotes.get("sz399001", {}).get("turnover_yi", 0.0), 2)
     total_a_turnover_yi = round(sh_amt + sz_amt, 2)
     broker_rows = []
     for b in BROKER_PROXIES[2:]:
         q = quotes.get(b["code"])
         if q:
             broker_rows.append({"code": b["code"], "name": b["name"], "price": q["price"], "pct_chg": q["pct_chg"], "turnover_yi": q["turnover_yi"]})
+    broker_avg_pct = round(sum(x["pct_chg"] for x in broker_rows) / len(broker_rows), 2) if broker_rows else None
+    hs300_pct = quotes.get("sh000300", {}).get("pct_chg")
+    broker_alpha = round(broker_avg_pct - hs300_pct, 2) if (broker_avg_pct is not None and hs300_pct is not None) else None
 
     fund_rows = []
     for f in resolved_funds:
@@ -825,6 +1114,7 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
             {
                 "fund_code": f["fund_code"],
                 "name": f["name"],
+                "style": f.get("style", ""),
                 "est_pct_chg": est_pct,
                 "coverage_pct": round(known_w * 100.0, 1),
                 "holdings_source": f["holdings_source"],
@@ -837,7 +1127,7 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
     hk_avg = round(sum(hk_pcts) / len(hk_pcts), 2) if hk_pcts else None
     us_avg = round(sum(us_pcts) / len(us_pcts), 2) if us_pcts else None
 
-    # 情绪合成：仅对有效分量加权归一化，避免缺失项伪装为50分；并用港股实时+成交额替换隔夜美股滞后项
+    # 情绪合成：仅对有效分量加权归一化
     score_parts: list[tuple[float, float]] = []
     if avg_spread is not None:
         score_parts.append((0.50, max(0.0, min(100.0, 50.0 + avg_spread * 1.5))))
@@ -859,7 +1149,19 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
     p20_vals = [v["parkinson20_pct"] for v in vol_rows if v.get("parkinson20_pct") is not None]
     avg_hv20 = round(sum(hv20_vals) / len(hv20_vals), 2) if hv20_vals else None
     avg_parkinson20 = round(sum(p20_vals) / len(p20_vals), 2) if p20_vals else None
-    now_cst = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S CST")
+    now_dt = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+    now_cst = now_dt.strftime("%Y-%m-%d %H:%M:%S CST")
+
+    hist_bundle = build_historical_series(
+        etf_klines=etf_klines,
+        idx_klines=idx_klines,
+        hk_klines=hk_klines,
+        sh_bars=sh_bars,
+        sz_bars=sz_bars,
+        broker_etf_bars=broker_etf_bars,
+        live_sentiment_score=sentiment_score,
+        live_date=now_dt.strftime("%Y-%m-%d"),
+    )
 
     return {
         "updated_at": now_cst,
@@ -867,6 +1169,8 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
             "sentiment_score": sentiment_score,
             "sentiment_label": sentiment_label,
             "total_a_turnover_yi": total_a_turnover_yi,
+            "sh_turnover_yi": sh_amt,
+            "sz_turnover_yi": sz_amt,
             "broad_etf_turnover_yi": round(broad_turnover, 2),
             "money_etf_turnover_yi": round(money_turnover, 2),
             "avg_spread_bps": avg_spread,
@@ -878,17 +1182,30 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
             "avg_parkinson20_pct": avg_parkinson20,
         },
         "etf_rows": etf_rows,
+        "etf_charts": etf_charts,
         "vol_rows": vol_rows,
+        "vol_history": hist_bundle["vol_history"],
+        "sentiment_history": hist_bundle["sentiment_history"],
         "overseas_rows": overseas_rows,
-        "broker_proxy": {"total_a_turnover_yi": total_a_turnover_yi, "items": broker_rows},
+        "overseas_history": overseas_history,
+        "broker_proxy": {
+            "total_a_turnover_yi": total_a_turnover_yi,
+            "sh_turnover_yi": sh_amt,
+            "sz_turnover_yi": sz_amt,
+            "avg_pct_chg": broker_avg_pct,
+            "alpha_vs_hs300_pct": broker_alpha,
+            "vol_pctiles": hist_bundle["vol_pctiles"],
+            "history": hist_bundle["market_history"],
+            "items": broker_rows,
+        },
         "fund_rows": fund_rows,
-        "qvix": fetch_qvix_akshare(),
-        "margin": fetch_margin_akshare(),
-        "etf_scale": fetch_etf_scale_and_pulse(),
-        "hsgt_postmarket": fetch_hsgt_postmarket(),
-        "macro_money": fetch_macro_money_supply(),
-        "sse_accounts": fetch_sse_new_accounts(),
-        "pboc_deposit": fetch_pboc_deposit(),
+        "qvix": qvix_res,
+        "margin": margin_res,
+        "etf_scale": scale_res,
+        "hsgt_postmarket": hsgt_res,
+        "macro_money": macro_res,
+        "sse_accounts": sse_acc_res,
+        "pboc_deposit": pboc_res,
         "monthly_baselines": MONTHLY_BASELINES,
     }
 
@@ -913,16 +1230,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </p>
       </div>
       <span class="px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs">
-        交易时段每10分钟 + 盘后全量自动更新
+        交易时段每10分钟 + 盘后全量自动更新 · 全图支持10年历史拉伸
       </span>
     </div>
 
     <div class="grid grid-cols-2 lg:grid-cols-6 gap-3 mb-6" id="kpiCards"></div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h2 class="text-base font-semibold mb-1">1. ETF 盘中 IOPV 折溢价 & 盘后份额追踪</h2>
-        <p class="text-xs text-slate-500 mb-3">优先采用实时 IOPV 折溢价（缺失时回退指数差代理），盘后追踪交易所份额变动</p>
+      <!-- 1. ETF 盘中折溢价 & 分时/K线量价 -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col">
+        <div class="flex items-start justify-between gap-2 mb-1">
+          <h2 class="text-base font-semibold">1. ETF 盘中 IOPV 折溢价 & 盘后份额追踪</h2>
+          <button type="button" data-info="sec1" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0">?</button>
+        </div>
+        <p class="text-xs text-slate-500 mb-3">点击表格行可切换下方分时/K线量价图（最长支持 10 年拉伸）</p>
         <div class="overflow-x-auto">
           <table class="w-full text-sm text-left">
             <thead class="text-xs text-slate-400 border-b border-slate-800">
@@ -939,12 +1260,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           </table>
         </div>
         <div id="scaleBox" class="mt-3 pt-3 border-t border-slate-800 text-xs text-slate-400"></div>
+
+        <div class="mt-4 pt-3 border-t border-slate-800">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div class="flex items-center gap-1.5 text-xs">
+              <span id="etfChartTitle" class="font-semibold text-indigo-300"></span>
+              <button type="button" id="btnEtfMin" class="px-2 py-0.5 rounded bg-indigo-600 text-white">分时(量价)</button>
+              <button type="button" id="btnEtfDay" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700">日K线(量价)</button>
+            </div>
+            <div class="flex flex-wrap gap-1 text-[11px]" id="etfRangeBtns"></div>
+          </div>
+          <div id="etfChart" class="w-full h-64"></div>
+        </div>
       </div>
 
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h2 class="text-base font-semibold mb-1">2. 中国版 VIX (50ETF QVIX) 与宽基滚动波动率</h2>
-        <p class="text-xs text-slate-500 mb-3">提供 20日滚动 HV20 / Parkinson20 连续口径，弥补 QVIX 上游停更/滞后；日内列为开盘以来极值估算</p>
-        <div id="qvixChart" class="w-full h-44 mb-4"></div>
+      <!-- 2. 中国版 VIX 与宽基滚动波动率 -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col">
+        <div class="flex items-start justify-between gap-2 mb-1">
+          <h2 class="text-base font-semibold">2. 中国版 VIX (50ETF QVIX) 与宽基滚动波动率</h2>
+          <button type="button" data-info="sec2" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0">?</button>
+        </div>
+        <p class="text-xs text-slate-500 mb-3">QVIX 叠加 20日滚动 HV20 / Parkinson20 连续口径，支持切换标的与最长 10 年时间范围拉伸</p>
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+          <select id="volTargetSelect" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"></select>
+          <div class="flex flex-wrap gap-1 text-[11px]" id="volRangeBtns"></div>
+        </div>
+        <div id="qvixChart" class="w-full h-60 mb-4"></div>
         <table class="w-full text-sm text-left">
           <thead class="text-xs text-slate-400 border-b border-slate-800">
             <tr>
@@ -961,41 +1302,106 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-6">
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h2 class="text-base font-semibold mb-1">3. 北向日频代理（海外中国 ETF + 港交所盘后成交）</h2>
-        <p class="text-xs text-slate-500 mb-3">港股标的为当日实时，美股标的为上一交易日收盘（隔夜映射），两者已分开标示</p>
-        <table class="w-full text-sm text-left mb-3">
-          <thead class="text-xs text-slate-400 border-b border-slate-800">
-            <tr>
-              <th class="py-2">标的</th>
-              <th class="py-2">时段</th>
-              <th class="py-2 text-right">最新价</th>
-              <th class="py-2 text-right">涨跌幅</th>
-            </tr>
-          </thead>
-          <tbody id="ovBody" class="divide-y divide-slate-800/60"></tbody>
-        </table>
-        <div id="hsgtBox" class="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300"></div>
-      </div>
-
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h2 class="text-base font-semibold mb-3">4. 上市券商景气度代理 & 公募基金盘中实时估值</h2>
-        <div class="mb-4">
-          <div class="text-xs text-slate-400 mb-2">沪深两市实时总成交额：<b id="totalATurnover" class="text-amber-300 font-mono"></b> 亿元（经纪业务核心代理，不含北交所）</div>
+      <!-- 3. 北向日频代理 -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col">
+        <div class="flex items-start justify-between gap-2 mb-1">
+          <h2 class="text-base font-semibold">3. 北向日频代理（海外中国 ETF + 港交所盘后成交）</h2>
+          <button type="button" data-info="sec3" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0">?</button>
+        </div>
+        <p class="text-xs text-slate-500 mb-3">覆盖 4 只港股实时 + 5 只美股隔夜中国资产 ETF；下方趋势支持最长 10 年拉伸</p>
+        <div class="overflow-x-auto mb-3">
           <table class="w-full text-sm text-left">
             <thead class="text-xs text-slate-400 border-b border-slate-800">
-              <tr><th class="py-1.5">券商代表标的</th><th class="py-1.5 text-right">现价</th><th class="py-1.5 text-right">涨跌幅</th><th class="py-1.5 text-right">成交(亿)</th></tr>
+              <tr>
+                <th class="py-1.5">标的</th>
+                <th class="py-1.5">时段</th>
+                <th class="py-1.5 text-right">最新价</th>
+                <th class="py-1.5 text-right">涨跌幅</th>
+              </tr>
             </thead>
-            <tbody id="brokerBody" class="divide-y divide-slate-800/60"></tbody>
+            <tbody id="ovBody" class="divide-y divide-slate-800/60"></tbody>
           </table>
         </div>
-        <div id="fundBox" class="space-y-2.5"></div>
+        <div id="hsgtBox" class="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 mb-3"></div>
+        <div class="pt-2 border-t border-slate-800">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div class="flex items-center gap-1.5 text-xs">
+              <button type="button" id="btnNorthAmt" class="px-2 py-0.5 rounded bg-indigo-600 text-white">北向成交额/历史净买</button>
+              <button type="button" id="btnNorthOv" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700">海外ETF归一化走势</button>
+            </div>
+            <div class="flex flex-wrap gap-1 text-[11px]" id="northRangeBtns"></div>
+          </div>
+          <div id="northChart" class="w-full h-56"></div>
+        </div>
+      </div>
+
+      <!-- 4. 上市券商景气度代理 & 公募基金盘中实时估值 -->
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-5 flex flex-col">
+        <div class="flex items-start justify-between gap-2 mb-2">
+          <h2 class="text-base font-semibold">4. 上市券商景气度代理 & 公募基金盘中实时估值</h2>
+          <button type="button" data-info="sec4" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0">?</button>
+        </div>
+        <div class="mb-4">
+          <div id="brokerSummary" class="text-xs text-slate-300 bg-slate-950 border border-slate-800 rounded-lg p-2.5 mb-2"></div>
+          <div class="overflow-x-auto mb-3">
+            <table class="w-full text-sm text-left">
+              <thead class="text-xs text-slate-400 border-b border-slate-800">
+                <tr><th class="py-1.5">券商代表标的</th><th class="py-1.5 text-right">现价</th><th class="py-1.5 text-right">涨跌幅</th><th class="py-1.5 text-right">成交(亿)</th></tr>
+              </thead>
+              <tbody id="brokerBody" class="divide-y divide-slate-800/60"></tbody>
+            </table>
+          </div>
+          <div class="flex items-center justify-between gap-2 mb-1.5">
+            <span class="text-xs text-slate-400">两市总成交量(亿手) vs 证券ETF(512880) 趋势</span>
+            <div class="flex gap-1 text-[11px]" id="brokerRangeBtns"></div>
+          </div>
+          <div id="brokerChart" class="w-full h-44 mb-3"></div>
+        </div>
+        <div class="border-t border-slate-800 pt-3">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-semibold text-slate-200">公募基金盘中估值追踪（共 <span id="fundCount">0</span> 只）</span>
+            <button type="button" data-info="fund" class="info-btn w-4 h-4 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+          </div>
+          <div id="fundBox" class="space-y-2 max-h-96 overflow-y-auto pr-1"></div>
+        </div>
       </div>
     </div>
 
+    <!-- 5. 宏观低频与盘后口径 -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-5">
-      <h2 class="text-base font-semibold mb-3">5. 宏观低频与盘后口径（两融 / M1-M2 / 开户数 / 私募规模 / 非银存款）</h2>
+      <div class="flex items-start justify-between gap-2 mb-3">
+        <h2 class="text-base font-semibold">5. 宏观低频与盘后口径（两融 / M1-M2 / 开户数 / 私募规模 / 存款）</h2>
+        <button type="button" data-info="sec5" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0">?</button>
+      </div>
       <div id="macroGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 text-xs"></div>
+    </div>
+  </div>
+
+  <!-- 解释弹窗 Modal -->
+  <div id="infoModal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-50 p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-5 shadow-2xl">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
+        <h3 id="infoModalTitle" class="text-base font-semibold text-white"></h3>
+        <button type="button" id="infoModalClose" class="text-slate-400 hover:text-white text-lg leading-none">&times;</button>
+      </div>
+      <div id="infoModalBody" class="text-sm text-slate-300 space-y-2 leading-relaxed"></div>
+    </div>
+  </div>
+
+  <!-- 增量资金情绪趋势弹窗 Modal -->
+  <div id="sentimentModal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-50 p-4">
+    <div class="bg-slate-900 border border-slate-700 rounded-xl max-w-4xl w-full p-5 shadow-2xl">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3 mb-3">
+        <div>
+          <h3 class="text-base font-semibold text-white">增量资金情绪合成 — 历史变化趋势</h3>
+          <p class="text-xs text-slate-400 mt-0.5">基于宽基相对指数差 + 港股中国ETF日收益 + 两市量能活跃度重构（当日锚定实时 IOPV 评分）</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="flex flex-wrap gap-1 text-xs" id="sentRangeBtns"></div>
+          <button type="button" id="sentModalClose" class="ml-2 text-slate-400 hover:text-white text-xl leading-none">&times;</button>
+        </div>
+      </div>
+      <div id="sentimentChart" class="w-full h-80"></div>
     </div>
   </div>
 
@@ -1006,38 +1412,215 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const fmtPct = (v) => (v === null || v === undefined) ? '--' : `${v > 0 ? '+' : ''}${v}%`;
     const fmtSigned = (v, unit = '') => (v === null || v === undefined) ? '--' : `${v > 0 ? '+' : ''}${v}${unit}`;
 
-    document.getElementById('updatedAt').textContent = DATA.updated_at;
-    document.getElementById('totalATurnover').textContent = DATA.broker_proxy.total_a_turnover_yi;
+    const INFO_TEXTS = {
+      kpi_sent: {
+        title: '增量资金情绪合成（0–100分）',
+        body: '<p><b>替代指标：</b>停更的银证转账净流入 & 工行银证转账指数。</p><p><b>计算公式：</b>50% × 宽基ETF实时IOPV折溢价得分 + 30% × 港股中国ETF实时涨跌得分 + 20% × 沪深两市总成交活跃度得分（相对1.5万亿基准）。</p><p><b>信号解读：</b>≥60 偏暖/增量特征；40~60 中性震荡；≤40 偏冷/存量流出。点击卡片可查看最长10年趋势。</p>'
+      },
+      kpi_turnover: {
+        title: '沪深两市总成交额',
+        body: '<p><b>替代指标：</b>停更的上市券商月度经营快报核心代理。</p><p><b>计算口径：</b>上证指数成交额(sh000001) + 深证成指成交额(sz399001)，单位亿元（不含北交所）。</p><p><b>解读：</b>直接反映券商经纪业务与市场风险偏好弹性。</p>'
+      },
+      kpi_spread: {
+        title: '宽基平均折溢价(bp)',
+        body: '<p><b>替代指标：</b>盘中ETF实时申赎与机构资金流向。</p><p><b>计算公式：</b>优先取 (ETF现价 - 实时IOPV) / IOPV × 10000（1% = 100bp）；IOPV缺失时回退 ETF与对应指数涨跌幅差。</p><p><b>解读：</b>≥ +15bp 常伴随买盘强劲与套利申购；≤ -15bp 常对应抛压与折价赎回。</p>'
+      },
+      kpi_money: {
+        title: '场内货基成交额',
+        body: '<p><b>含义：</b>华宝添益(511990) 与 银华日利(511880) 两只场内最大现金蓄水池的总成交额。</p><p><b>解读：</b>放量下跌或大幅折价往往意味着资金流出货基抄底股票；放量溢价则常见于避险或休市前闲置资金停泊。</p>'
+      },
+      kpi_overseas: {
+        title: '港股/美股中国ETF均值',
+        body: '<p><b>替代指标：</b>停更的盘中北向资金实时净流入。</p><p><b>口径分离：</b>主值取 4 只港股中国ETF（当日实时交易），副标题标示 5 只美股中国ETF（上一交易日隔夜收盘），避免跨时区混淆。</p>'
+      },
+      kpi_vol: {
+        title: 'QVIX / 宽基 HV20',
+        body: '<p><b>替代指标：</b>官方暂停更新的中国波指(iVIX)与市场恐慌度代理。</p><p><b>口径：</b>QVIX 为上证50ETF期权隐含波动率；宽基 HV20 为 6 只宽基ETF近20日收盘对数收益年化波动率，在QVIX上游滞后时提供连续波动率观测。</p>'
+      },
+      sec1: {
+        title: '1. ETF IOPV 折溢价 & 盘后份额',
+        body: '<p>盘中监控 6 只核心宽基 + 2 只场内货基的实时折溢价(bp)与成交额，盘后接入上交所/深交所最新 ETF 份额及上交所日份额变化（Δ亿份，机构脉冲代理）。</p><p>点击表格任意一行可在下方查看该 ETF 当日分时或最长 10 年日 K 线量价图。</p>'
+      },
+      sec2: {
+        title: '2. 中国版 VIX 与宽基滚动波动率',
+        body: '<p>将 50ETF 期权隐含波动率 QVIX 与 6 只宽基 ETF 的 20 日历史波动率(HV20)、20 日 Parkinson 极值波动率叠加展示，支持 1月~10年 时间轴拉伸。</p><p>表内“日内Parkinson”基于当日开盘以来高低点估算，盘初会偏低，收盘后为完整日频口径。</p>'
+      },
+      sec3: {
+        title: '3. 北向日频代理（海外中国ETF + 港交所盘后）',
+        body: '<p>涵盖 4 只港股实时 ETF 与 5 只美股隔夜 ETF，并拉取港交所盘后沪股通/深股通成交总额（亿元）及近10年历史轨迹（2024年8月前含官方历史净买额）。</p>'
+      },
+      sec4: {
+        title: '4. 上市券商景气度代理',
+        body: '<p>通过沪深两市实时成交额、两市总成交量近1/3/10年历史分位数、以及 2 只券商ETF + 6 只头部券商股的实时涨跌与相对沪深300超额收益，替代停更的上市券商月报。</p>'
+      },
+      fund: {
+        title: '公募基金盘中实时估值',
+        body: '<p>通过天天基金自动同步各基金最新季报前十大重仓股（支持 A 股与港股），结合腾讯实时行情按重仓权重归一化后乘以预设股票仓位估算当日净值涨跌幅。</p><p>“覆盖 XX%”表示命中的前十大重仓股占基金净值比例，覆盖越高估值越接近真实持仓。</p>'
+      },
+      sec5: {
+        title: '5. 宏观低频与盘后口径',
+        body: '<p>聚合盘后/月度资金面硬口径：沪深两融余额（杠杆代理）、央行 M1/M2 与剪刀差、上交所官网月度 A 股新开户数、中基协私募证券存续规模基线、以及央行月度住户/其他存款变动。</p>'
+      },
+      m_margin: { title: '沪深两融余额', body: '<p>取自上交所(stock_margin_sse)与深交所(stock_margin_szse)最新交易日融资融券余额合计（亿元）及较上一交易日增减，反映市场场内杠杆意愿。</p>' },
+      m_money: { title: '央行 M1 / M2 货币供应量', body: '<p>取自央行月度货币供应量统计（macro_china_money_supply）。M1-M2 剪刀差回升通常意味企业活期资金活化、市场流动性预期改善。</p>' },
+      m_sse: { title: '上交所月度 A 股新开户', body: '<p>直连上交所统计月报接口自动同步最新月度 A 股新开户数（万户）及年内累计，用于追踪散户与增量资金入场节奏。</p>' },
+      m_amac: { title: '私募证券月度规模(AMAC基线)', body: '<p>中基协官方发布的私募证券投资基金月度存续规模、环比增减及新备案数量，用于观察私募机构资金体量变化（月报发布后更新基线）。</p>' },
+      m_pboc: { title: '央行住户/其他存款', body: '<p>通过 AKShare macro_rmb_deposit 自动同步最新央行月度人民币存款余额（住户储蓄存款年内累计变化 + 其他存款月度环比），并保留官方金融统计非银存款基线作对照。</p>' },
+    };
 
+    const modalEl = document.getElementById('infoModal');
+    const openInfo = (key) => {
+      const item = INFO_TEXTS[key];
+      if (!item) return;
+      document.getElementById('infoModalTitle').textContent = item.title;
+      document.getElementById('infoModalBody').innerHTML = item.body;
+      modalEl.classList.remove('hidden');
+      modalEl.classList.add('flex');
+    };
+    document.getElementById('infoModalClose').onclick = () => { modalEl.classList.add('hidden'); modalEl.classList.remove('flex'); };
+    modalEl.onclick = (e) => { if (e.target === modalEl) document.getElementById('infoModalClose').click(); };
+
+    document.addEventListener('click', (e) => {
+      const btn = e.target.closest('.info-btn');
+      if (btn) {
+        e.stopPropagation();
+        openInfo(btn.dataset.info);
+      }
+    });
+
+    const RANGE_OPTS = [
+      { id: '1m', label: '1月', days: 22 },
+      { id: '3m', label: '3月', days: 66 },
+      { id: '1y', label: '1年', days: 250 },
+      { id: '3y', label: '3年', days: 750 },
+      { id: '5y', label: '5年', days: 1250 },
+      { id: '10y', label: '10年', days: 99999 },
+    ];
+    const sliceByDays = (arr, days) => (!arr || !arr.length || days >= arr.length) ? (arr || []) : arr.slice(-days);
+    const calcZoomStartPct = (len, days) => (len <= 0 || days >= len) ? 0 : Math.max(0, Math.round((1 - days / len) * 1000) / 10);
+    const renderRangeBtns = (containerId, activeId, onPick, opts = RANGE_OPTS) => {
+      const el = document.getElementById(containerId);
+      el.innerHTML = opts.map(o => `<button type="button" data-r="${o.id}" class="px-1.5 py-0.5 rounded ${o.id === activeId ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'}">${o.label}</button>`).join('');
+      el.querySelectorAll('button').forEach(b => b.onclick = () => onPick(b.dataset.r));
+    };
+
+    document.getElementById('updatedAt').textContent = DATA.updated_at;
+
+    // KPI Cards
     const s = DATA.summary;
     const qvixText = DATA.qvix.latest ? DATA.qvix.latest.close : '待同步';
     const hv20Text = s.avg_hv20_pct !== null && s.avg_hv20_pct !== undefined ? `${s.avg_hv20_pct}%` : '--';
-    const qvixSub = DATA.qvix.latest ? `QVIX截至 ${DATA.qvix.latest.date} · 20日P ${s.avg_parkinson20_pct ?? '--'}%` : '20日滚动波动率代理';
-    document.getElementById('kpiCards').innerHTML = [
-      { title: '增量资金情绪合成', val: s.sentiment_score ?? '--', sub: s.sentiment_label, color: 'text-amber-400' },
-      { title: '沪深两市总成交', val: `${s.total_a_turnover_yi}亿`, sub: '券商经纪代理', color: 'text-white' },
-      { title: '宽基平均折溢价', val: s.avg_spread_bps !== null ? `${s.avg_spread_bps} bp` : '--', sub: `宽基成交 ${s.broad_etf_turnover_yi} 亿`, color: cls(s.avg_spread_bps) },
-      { title: '场内货基成交', val: `${s.money_etf_turnover_yi}亿`, sub: '蓄水池资金异动', color: 'text-indigo-400' },
-      { title: '港股中国ETF实时', val: fmtPct(s.hk_overseas_avg_pct), sub: `美股隔夜 ${fmtPct(s.us_overseas_avg_pct)}`, color: cls(s.hk_overseas_avg_pct) },
-      { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: qvixSub, color: 'text-rose-400' },
-    ].map(c => `
-      <div class="bg-slate-900 border border-slate-800 rounded-xl p-3.5">
-        <div class="text-xs text-slate-400">${esc(c.title)}</div>
+    const qvixSub = DATA.qvix.latest ? `QVIX(${DATA.qvix.latest.date}) · P20 ${s.avg_parkinson20_pct ?? '--'}%` : '20日滚动波动率代理';
+    const kpiDefs = [
+      { title: '增量资金情绪合成', val: s.sentiment_score ?? '--', sub: `${s.sentiment_label} · 点击看趋势 ↗`, color: 'text-amber-400', info: 'kpi_sent', clickable: true },
+      { title: '沪深两市总成交', val: `${s.total_a_turnover_yi}亿`, sub: `沪市 ${s.sh_turnover_yi}亿 · 深市 ${s.sz_turnover_yi}亿`, color: 'text-white', info: 'kpi_turnover' },
+      { title: '宽基平均折溢价', val: s.avg_spread_bps !== null ? `${s.avg_spread_bps} bp` : '--', sub: `宽基成交 ${s.broad_etf_turnover_yi} 亿`, color: cls(s.avg_spread_bps), info: 'kpi_spread' },
+      { title: '场内货基成交', val: `${s.money_etf_turnover_yi}亿`, sub: '蓄水池资金异动', color: 'text-indigo-400', info: 'kpi_money' },
+      { title: '港股中国ETF实时', val: fmtPct(s.hk_overseas_avg_pct), sub: `美股隔夜 ${fmtPct(s.us_overseas_avg_pct)}`, color: cls(s.hk_overseas_avg_pct), info: 'kpi_overseas' },
+      { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: qvixSub, color: 'text-rose-400', info: 'kpi_vol' },
+    ];
+    document.getElementById('kpiCards').innerHTML = kpiDefs.map(c => `
+      <div ${c.clickable ? 'id="sentimentKpiCard"' : ''} class="relative bg-slate-900 border ${c.clickable ? 'border-amber-500/40 hover:border-amber-400 cursor-pointer transition' : 'border-slate-800'} rounded-xl p-3.5">
+        <button type="button" data-info="${c.info}" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="text-xs text-slate-400 pr-5">${esc(c.title)}</div>
         <div class="text-xl font-bold mt-1 font-mono ${c.color}">${esc(c.val)}</div>
-        <div class="text-xs text-slate-500 mt-1">${esc(c.sub)}</div>
+        <div class="text-[11px] text-slate-400 mt-1 leading-tight">${esc(c.sub)}</div>
       </div>
     `).join('');
 
-    document.getElementById('etfBody').innerHTML = DATA.etf_rows.map(r => `
-      <tr>
-        <td class="py-1.5"><a href="${esc(r.url)}" target="_blank" class="text-indigo-300 hover:underline font-medium">${esc(r.name)}</a></td>
-        <td class="py-1.5 text-right font-mono">${r.price}</td>
-        <td class="py-1.5 text-right font-mono ${cls(r.pct_chg)}">${fmtPct(r.pct_chg)}</td>
-        <td class="py-1.5 text-right font-mono ${cls(r.spread_bps)}" title="${esc(r.spread_method)}">${r.spread_bps ?? '--'}</td>
-        <td class="py-1.5 text-right font-mono">${r.turnover_yi}</td>
-        <td class="py-1.5 pl-2 text-xs text-slate-400">${esc(r.flow_hint)}</td>
-      </tr>
-    `).join('');
+    // 1. ETF 表格 + 分时/K线量价图
+    let activeEtfCode = DATA.etf_rows.length ? DATA.etf_rows[0].code : 'sh510300';
+    let activeEtfMode = 'minute'; // 'minute' | 'day'
+    let activeEtfRange = '1y';
+    const etfChartInst = window.echarts ? echarts.init(document.getElementById('etfChart')) : null;
+
+    const renderEtfTable = () => {
+      document.getElementById('etfBody').innerHTML = DATA.etf_rows.map(r => `
+        <tr data-code="${esc(r.code)}" class="cursor-pointer transition ${r.code === activeEtfCode ? 'bg-indigo-950/50' : 'hover:bg-slate-800/40'}">
+          <td class="py-1.5"><span class="text-indigo-300 font-medium">${esc(r.name)}</span> <a href="${esc(r.url)}" target="_blank" onclick="event.stopPropagation()" class="text-[10px] text-slate-500 hover:text-indigo-400">↗</a></td>
+          <td class="py-1.5 text-right font-mono">${r.price}</td>
+          <td class="py-1.5 text-right font-mono ${cls(r.pct_chg)}">${fmtPct(r.pct_chg)}</td>
+          <td class="py-1.5 text-right font-mono ${cls(r.spread_bps)}" title="${esc(r.spread_method)}">${r.spread_bps ?? '--'}</td>
+          <td class="py-1.5 text-right font-mono">${r.turnover_yi}</td>
+          <td class="py-1.5 pl-2 text-xs text-slate-400">${esc(r.flow_hint)}</td>
+        </tr>
+      `).join('');
+      document.querySelectorAll('#etfBody tr').forEach(tr => {
+        tr.onclick = () => { activeEtfCode = tr.dataset.code; renderEtfTable(); renderEtfChart(); };
+      });
+    };
+
+    const renderEtfChart = () => {
+      if (!etfChartInst) return;
+      const pack = (DATA.etf_charts || {})[activeEtfCode];
+      if (!pack) return;
+      document.getElementById('etfChartTitle').textContent = pack.name;
+      document.getElementById('btnEtfMin').className = `px-2 py-0.5 rounded ${activeEtfMode === 'minute' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`;
+      document.getElementById('btnEtfDay').className = `px-2 py-0.5 rounded ${activeEtfMode === 'day' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`;
+      document.getElementById('etfRangeBtns').style.display = activeEtfMode === 'day' ? 'flex' : 'none';
+
+      if (activeEtfMode === 'minute') {
+        const bars = (pack.minute && pack.minute.bars) || [];
+        if (!bars.length) {
+          etfChartInst.clear();
+          return;
+        }
+        etfChartInst.setOption({
+          animation: false,
+          tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+          axisPointer: { link: [{ xAxisIndex: 'all' }] },
+          grid: [{ left: 48, right: 14, top: 18, height: '54%' }, { left: 48, right: 14, top: '76%', height: '16%' }],
+          xAxis: [
+            { type: 'category', data: bars.map(b => b[0]), axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+            { type: 'category', gridIndex: 1, data: bars.map(b => b[0]), axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
+          ],
+          yAxis: [
+            { scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+            { gridIndex: 1, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}万' }, splitLine: { show: false } }
+          ],
+          series: [
+            { name: '现价', type: 'line', showSymbol: false, data: bars.map(b => b[1]), lineStyle: { color: '#38bdf8', width: 1.5 } },
+            { name: '均价', type: 'line', showSymbol: false, data: bars.map(b => b[2]), lineStyle: { color: '#fbbf24', width: 1, type: 'dashed' } },
+            { name: '成交额(万)', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: bars.map(b => b[3]), itemStyle: { color: '#6366f1' } }
+          ]
+        }, true);
+      } else {
+        const bars = pack.daily || [];
+        const opt = RANGE_OPTS.find(o => o.id === activeEtfRange) || RANGE_OPTS[2];
+        const startPct = calcZoomStartPct(bars.length, opt.days);
+        const dates = bars.map(b => b[0]);
+        const kdata = bars.map(b => [b[1], b[2], b[4], b[3]]); // [open, close, low, high]
+        const vols = bars.map((b) => ({ value: b[5], itemStyle: { color: b[2] >= b[1] ? '#fb7185' : '#34d399' } }));
+        etfChartInst.setOption({
+          animation: false,
+          tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+          axisPointer: { link: [{ xAxisIndex: 'all' }] },
+          grid: [{ left: 48, right: 14, top: 14, height: '48%' }, { left: 48, right: 14, top: '67%', height: '14%' }],
+          xAxis: [
+            { type: 'category', data: dates, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+            { type: 'category', gridIndex: 1, data: dates, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
+          ],
+          yAxis: [
+            { scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+            { gridIndex: 1, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}万手' }, splitLine: { show: false } }
+          ],
+          dataZoom: [
+            { type: 'inside', xAxisIndex: [0, 1], start: startPct, end: 100 },
+            { type: 'slider', xAxisIndex: [0, 1], bottom: 2, height: 18, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 9 } }
+          ],
+          series: [
+            { name: '日K(前复权)', type: 'candlestick', data: kdata, itemStyle: { color: '#fb7185', color0: '#34d399', borderColor: '#fb7185', borderColor0: '#34d399' } },
+            { name: '成交量(万手)', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: vols }
+          ]
+        }, true);
+      }
+      renderRangeBtns('etfRangeBtns', activeEtfRange, (r) => { activeEtfRange = r; renderEtfChart(); });
+    };
+
+    document.getElementById('btnEtfMin').onclick = () => { activeEtfMode = 'minute'; renderEtfChart(); };
+    document.getElementById('btnEtfDay').onclick = () => { activeEtfMode = 'day'; renderEtfChart(); };
+    renderEtfTable();
+    renderEtfChart();
 
     document.getElementById('scaleBox').innerHTML = DATA.etf_scale.status === 'ok'
       ? `最新交易所份额(亿份${DATA.etf_scale.sse_stat_date ? ' · 沪市日期 ' + esc(DATA.etf_scale.sse_stat_date) : ''})：` + DATA.etf_scale.items.map(x => {
@@ -1046,7 +1629,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             : '';
           return `<span class="mr-3 inline-block text-slate-200">${esc(x.name)} <b class="font-mono">${x.shares_yi ?? '--'}</b>${deltaHtml}</span>`;
         }).join('')
-      : '盘后 ETF 精确份额待 AKShare 同步（fund_etf_scale_sse / fund_etf_scale_szse）。';
+      : '盘后 ETF 精确份额待 AKShare 同步。';
+
+    // 2. QVIX + 10年滚动波动率图表
+    let activeVolTarget = 'avg';
+    let activeVolRange = '1y';
+    const volChartInst = window.echarts ? echarts.init(document.getElementById('qvixChart')) : null;
+    const volSelectEl = document.getElementById('volTargetSelect');
+    volSelectEl.innerHTML = `<option value="avg">6只宽基ETF均值 (vs 50ETF QVIX)</option>` +
+      DATA.vol_rows.map(v => `<option value="${esc(v.code)}">${esc(v.name)} (vs 50ETF QVIX)</option>`).join('');
+    volSelectEl.onchange = () => { activeVolTarget = volSelectEl.value; renderVolChart(); };
+
+    const renderVolChart = () => {
+      if (!volChartInst) return;
+      const vh = DATA.vol_history || {};
+      const rollArr = activeVolTarget === 'avg' ? (vh.avg || []) : ((vh.by_code || {})[activeVolTarget] || []);
+      const qArr = (DATA.qvix && DATA.qvix.history) || [];
+      const qMap = Object.fromEntries(qArr.map(x => [x[0], x[1]]));
+      const rMap = Object.fromEntries(rollArr.map(x => [x[0], [x[1], x[2]]]));
+      const dates = Array.from(new Set([...qArr.map(x => x[0]), ...rollArr.map(x => x[0])])).sort();
+      if (!dates.length) return;
+      const opt = RANGE_OPTS.find(o => o.id === activeVolRange) || RANGE_OPTS[2];
+      const startPct = calcZoomStartPct(dates.length, opt.days);
+      volChartInst.setOption({
+        animation: false,
+        tooltip: { trigger: 'axis' },
+        legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 12, itemHeight: 8 },
+        grid: { left: 40, right: 14, top: 26, bottom: 44 },
+        xAxis: { type: 'category', data: dates, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+        yAxis: { type: 'value', scale: true, axisLabel: { color: '#94a3b8', fontSize: 10, formatter: '{value}%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+        dataZoom: [
+          { type: 'inside', start: startPct, end: 100 },
+          { type: 'slider', bottom: 4, height: 18, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 9 } }
+        ],
+        series: [
+          { name: '50ETF QVIX', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => qMap[d] ?? null), lineStyle: { color: '#fb7185', width: 1.8 } },
+          { name: 'HV20', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => rMap[d] ? rMap[d][0] : null), lineStyle: { color: '#38bdf8', width: 1.5 } },
+          { name: 'Parkinson20', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => rMap[d] ? rMap[d][1] : null), lineStyle: { color: '#fbbf24', width: 1.3, type: 'dashed' } },
+        ]
+      }, true);
+      renderRangeBtns('volRangeBtns', activeVolRange, (r) => { activeVolRange = r; renderVolChart(); });
+    };
+    renderVolChart();
 
     document.getElementById('volBody').innerHTML = DATA.vol_rows.map(v => `
       <tr>
@@ -1058,10 +1682,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </tr>
     `).join('');
 
+    // 3. 北向日频代理 + 10年趋势
     document.getElementById('ovBody').innerHTML = DATA.overseas_rows.map(o => `
       <tr>
         <td class="py-1.5 font-medium">${esc(o.name)}</td>
-        <td class="py-1.5 text-xs text-slate-400">${esc(o.session)}</td>
+        <td class="py-1.5 text-xs ${o.market === 'HK' ? 'text-sky-400' : 'text-slate-400'}">${esc(o.session)}</td>
         <td class="py-1.5 text-right font-mono">${o.price}</td>
         <td class="py-1.5 text-right font-mono ${cls(o.pct_chg)}">${fmtPct(o.pct_chg)}</td>
       </tr>
@@ -1081,27 +1706,149 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('hsgtBox').innerHTML = `<b>港交所官方月报：</b><a href="https://www.hkex.com.hk/mutual-market/stock-connect/statistics/historical-monthly?sc_lang=zh-HK" target="_blank" class="text-indigo-400 underline">查看 HKEX 沪深股通统计</a>（当前盘后接口降级）。`;
     }
 
-    document.getElementById('brokerBody').innerHTML = DATA.broker_proxy.items.map(b => `
+    let activeNorthMode = 'amt'; // 'amt' | 'ov'
+    let activeNorthRange = '1y';
+    const northChartInst = window.echarts ? echarts.init(document.getElementById('northChart')) : null;
+    const renderNorthChart = () => {
+      if (!northChartInst) return;
+      document.getElementById('btnNorthAmt').className = `px-2 py-0.5 rounded ${activeNorthMode === 'amt' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`;
+      document.getElementById('btnNorthOv').className = `px-2 py-0.5 rounded ${activeNorthMode === 'ov' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`;
+
+      if (activeNorthMode === 'amt') {
+        const arr = (hsgt && hsgt.history) || [];
+        if (!arr.length) return;
+        const opt = RANGE_OPTS.find(o => o.id === activeNorthRange) || RANGE_OPTS[2];
+        const startPct = calcZoomStartPct(arr.length, opt.days);
+        northChartInst.setOption({
+          animation: false,
+          tooltip: { trigger: 'axis' },
+          legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 12, itemHeight: 8 },
+          grid: { left: 48, right: 44, top: 26, bottom: 44 },
+          xAxis: { type: 'category', data: arr.map(x => x[0]), axisLabel: { color: '#94a3b8', fontSize: 10 } },
+          yAxis: [
+            { type: 'value', name: '成交(亿)', nameTextStyle: { color: '#64748b', fontSize: 9 }, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+            { type: 'value', name: '净买(亿)', nameTextStyle: { color: '#64748b', fontSize: 9 }, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { show: false } }
+          ],
+          dataZoom: [
+            { type: 'inside', start: startPct, end: 100 },
+            { type: 'slider', bottom: 4, height: 18, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 9 } }
+          ],
+          series: [
+            { name: '北向成交额(亿)', type: 'bar', data: arr.map(x => x[1]), itemStyle: { color: 'rgba(56,189,248,0.65)' } },
+            { name: '历史净买额(24.08前)', type: 'line', yAxisIndex: 1, showSymbol: false, data: arr.map(x => x[2]), lineStyle: { color: '#fbbf24', width: 1.5 } }
+          ]
+        }, true);
+      } else {
+        const ovHist = DATA.overseas_history || {};
+        const pickCodes = ['hk02823', 'hk03188', 'hk03033', 'usASHR', 'usKWEB'].filter(c => (ovHist[c] || []).length > 0);
+        if (!pickCodes.length) return;
+        const opt = RANGE_OPTS.find(o => o.id === activeNorthRange) || RANGE_OPTS[2];
+        const dates = Array.from(new Set(pickCodes.flatMap(c => ovHist[c].map(x => x[0])))).sort();
+        const slicedDates = sliceByDays(dates, opt.days);
+        const baseDate = slicedDates[0] || dates[0];
+        const nameMap = Object.fromEntries(DATA.overseas_rows.map(o => [o.code, o.name]));
+        const colors = ['#38bdf8', '#fbbf24', '#c084fc', '#fb7185', '#34d399'];
+        const series = pickCodes.map((code, idx) => {
+          const mp = Object.fromEntries(ovHist[code].map(x => [x[0], x[1]]));
+          const baseVal = mp[baseDate] || ovHist[code].find(x => x[0] >= baseDate)?.[1] || ovHist[code][0][1];
+          return {
+            name: nameMap[code] || code,
+            type: 'line',
+            showSymbol: false,
+            connectNulls: true,
+            data: dates.map(d => (mp[d] && baseVal) ? Math.round((mp[d] / baseVal) * 1000) / 10 : null),
+            lineStyle: { color: colors[idx % colors.length], width: 1.5 }
+          };
+        });
+        const startPct = calcZoomStartPct(dates.length, opt.days);
+        northChartInst.setOption({
+          animation: false,
+          tooltip: { trigger: 'axis' },
+          legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 10, itemHeight: 8 },
+          grid: { left: 44, right: 14, top: 28, bottom: 44 },
+          xAxis: { type: 'category', data: dates, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+          yAxis: { type: 'value', scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+          dataZoom: [
+            { type: 'inside', start: startPct, end: 100 },
+            { type: 'slider', bottom: 4, height: 18, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 9 } }
+          ],
+          series
+        }, true);
+      }
+      renderRangeBtns('northRangeBtns', activeNorthRange, (r) => { activeNorthRange = r; renderNorthChart(); });
+    };
+    document.getElementById('btnNorthAmt').onclick = () => { activeNorthMode = 'amt'; renderNorthChart(); };
+    document.getElementById('btnNorthOv').onclick = () => { activeNorthMode = 'ov'; renderNorthChart(); };
+    renderNorthChart();
+
+    // 4. 上市券商代理 + 趋势 + 7只公募基金
+    const bp = DATA.broker_proxy;
+    const pctiles = bp.vol_pctiles || {};
+    document.getElementById('brokerSummary').innerHTML = `
+      <div>两市实时成交：<b class="text-amber-300 font-mono">${bp.total_a_turnover_yi} 亿</b>（沪 ${bp.sh_turnover_yi}亿 / 深 ${bp.sz_turnover_yi}亿）</div>
+      <div class="text-slate-400 mt-0.5">
+        券商8标的均值 <b class="${cls(bp.avg_pct_chg)} font-mono">${fmtPct(bp.avg_pct_chg)}</b> · 相对沪深300 <b class="${cls(bp.alpha_vs_hs300_pct)} font-mono">${fmtPct(bp.alpha_vs_hs300_pct)}</b>
+        · 成交量历史分位：近1年 <b class="text-sky-300">${pctiles.pctile_1y ?? '--'}%</b> / 近3年 <b class="text-sky-300">${pctiles.pctile_3y ?? '--'}%</b> / 近10年 <b class="text-sky-300">${pctiles.pctile_10y ?? '--'}%</b>
+      </div>
+    `;
+    document.getElementById('brokerBody').innerHTML = bp.items.map(b => `
       <tr>
-        <td class="py-1.5 font-medium">${esc(b.name)}</td>
-        <td class="py-1.5 text-right font-mono">${b.price}</td>
-        <td class="py-1.5 text-right font-mono ${cls(b.pct_chg)}">${fmtPct(b.pct_chg)}</td>
-        <td class="py-1.5 text-right font-mono">${b.turnover_yi}</td>
+        <td class="py-1 font-medium">${esc(b.name)}</td>
+        <td class="py-1 text-right font-mono">${b.price}</td>
+        <td class="py-1 text-right font-mono ${cls(b.pct_chg)}">${fmtPct(b.pct_chg)}</td>
+        <td class="py-1 text-right font-mono">${b.turnover_yi}</td>
       </tr>
     `).join('');
 
+    let activeBrokerRange = '3y';
+    const brokerChartInst = window.echarts ? echarts.init(document.getElementById('brokerChart')) : null;
+    const renderBrokerChart = () => {
+      if (!brokerChartInst) return;
+      const arr = bp.history || [];
+      if (!arr.length) return;
+      const opt = RANGE_OPTS.find(o => o.id === activeBrokerRange) || RANGE_OPTS[3];
+      const startPct = calcZoomStartPct(arr.length, opt.days);
+      brokerChartInst.setOption({
+        animation: false,
+        tooltip: { trigger: 'axis' },
+        legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 10, itemHeight: 8 },
+        grid: { left: 42, right: 38, top: 24, bottom: 40 },
+        xAxis: { type: 'category', data: arr.map(x => x[0]), axisLabel: { color: '#94a3b8', fontSize: 9 } },
+        yAxis: [
+          { type: 'value', axisLabel: { color: '#94a3b8', fontSize: 9 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+          { type: 'value', scale: true, axisLabel: { color: '#fb7185', fontSize: 9 }, splitLine: { show: false } }
+        ],
+        dataZoom: [
+          { type: 'inside', start: startPct, end: 100 },
+          { type: 'slider', bottom: 2, height: 16, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 9 } }
+        ],
+        series: [
+          { name: '两市成交量(亿手)', type: 'bar', data: arr.map(x => x[1]), itemStyle: { color: 'rgba(56,189,248,0.45)' } },
+          { name: '证券ETF(512880)', type: 'line', yAxisIndex: 1, showSymbol: false, data: arr.map(x => x[2]), lineStyle: { color: '#fb7185', width: 1.5 } }
+        ]
+      }, true);
+      renderRangeBtns('brokerRangeBtns', activeBrokerRange, (r) => { activeBrokerRange = r; renderBrokerChart(); });
+    };
+    renderBrokerChart();
+
+    document.getElementById('fundCount').textContent = DATA.fund_rows.length;
     document.getElementById('fundBox').innerHTML = DATA.fund_rows.map(f => `
       <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
         <div class="flex justify-between items-center gap-2">
-          <span class="font-medium text-sm">${esc(f.name)} (${esc(f.fund_code)}) <span class="text-xs text-slate-500">[${esc(f.holdings_source)} · 覆盖 ${f.coverage_pct}%]</span></span>
-          <span class="text-lg font-bold font-mono ${cls(f.est_pct_chg)}">${fmtPct(f.est_pct_chg)}</span>
+          <div>
+            <span class="font-medium text-sm">${esc(f.name)} (${esc(f.fund_code)})</span>
+            ${f.style ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-indigo-300">${esc(f.style)}</span>` : ''}
+            <div class="text-[11px] text-slate-500 mt-0.5">${esc(f.holdings_source)} · 前十重仓覆盖 ${f.coverage_pct}%</div>
+          </div>
+          <span class="text-lg font-bold font-mono ${cls(f.est_pct_chg)} shrink-0">${fmtPct(f.est_pct_chg)}</span>
         </div>
-        <div class="text-xs text-slate-400 mt-1 flex flex-wrap gap-x-2 gap-y-1">
+        <div class="text-[11px] text-slate-400 mt-1.5 flex flex-wrap gap-x-2 gap-y-1">
           ${f.holdings.map(h => `<span>${esc(h.name)}(${h.weight_pct}%) <b class="${cls(h.pct_chg)}">${fmtPct(h.pct_chg)}</b></span>`).join(' · ')}
         </div>
       </div>
     `).join('');
 
+    // 5. 宏观低频与盘后口径（每卡带 ? 解释）
     const b = DATA.monthly_baselines;
     const mg = DATA.margin;
     const mm = DATA.macro_money;
@@ -1122,45 +1869,84 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       : `<div>${esc(pbocBase.period)}: 非银新增 <b class="text-emerald-300">+${pbocBase.nonbank_deposit_trillion} 万亿</b>（住户 +${pbocBase.household_deposit_trillion} 万亿）</div>`;
 
     document.getElementById('macroGrid').innerHTML = `
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="font-semibold text-slate-200 mb-1">沪深两融余额(杠杆代理)</div>
+      <div class="relative p-3 rounded-lg bg-slate-950 border border-slate-800">
+        <button type="button" data-info="m_margin" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="font-semibold text-slate-200 mb-1 pr-5">沪深两融余额(杠杆代理)</div>
         ${marginHtml}
         <a href="https://data.eastmoney.com/rzrq/" target="_blank" class="text-indigo-400 underline mt-1 inline-block">东方财富两融</a>
       </div>
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="font-semibold text-slate-200 mb-1">央行货币供应量(M1 / M2)</div>
+      <div class="relative p-3 rounded-lg bg-slate-950 border border-slate-800">
+        <button type="button" data-info="m_money" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="font-semibold text-slate-200 mb-1 pr-5">央行货币供应量(M1 / M2)</div>
         ${moneyHtml}
         <a href="https://data.eastmoney.com/cjsj/hbgyl.html" target="_blank" class="text-indigo-400 underline mt-1 inline-block">央行货币供应</a>
       </div>
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="font-semibold text-slate-200 mb-1">上交所月度 A 股新开户 <span class="text-[10px] text-emerald-400 font-normal">[${esc(sseAcc.source || '基线')}]</span></div>
+      <div class="relative p-3 rounded-lg bg-slate-950 border border-slate-800">
+        <button type="button" data-info="m_sse" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="font-semibold text-slate-200 mb-1 pr-5">上交所月度 A 股新开户 <span class="text-[10px] text-emerald-400 font-normal">[${esc(sseAcc.source || '基线')}]</span></div>
         <div>${esc(sseAcc.latest_month)}: <b class="text-amber-300">${sseAcc.a_share_wan} 万户</b>（年内累计 ${sseAcc.ytd_a_share_wan} 万户）</div>
         <a href="${esc(sseAcc.source_url)}" target="_blank" class="text-indigo-400 underline mt-1 inline-block">上交所月报</a>
       </div>
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="font-semibold text-slate-200 mb-1">私募证券月度规模(AMAC基线)</div>
+      <div class="relative p-3 rounded-lg bg-slate-950 border border-slate-800">
+        <button type="button" data-info="m_amac" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="font-semibold text-slate-200 mb-1 pr-5">私募证券月度规模(AMAC基线)</div>
         <div>${esc(b.amac_private_securities.latest_month)}: <b class="text-sky-300">${b.amac_private_securities.securities_trillion} 万亿</b>（环比 ${b.amac_private_securities.mom_securities_trillion} 万亿，新备案 ${b.amac_private_securities.new_filed_count} 只）</div>
         <a href="${esc(b.amac_private_securities.source_url)}" target="_blank" class="text-indigo-400 underline mt-1 inline-block">东方财富私募月报</a>
       </div>
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="font-semibold text-slate-200 mb-1">央行住户/其他存款 <span class="text-[10px] text-emerald-400 font-normal">[${esc(pboc.status === 'ok' ? '自动同步' : '基线')}]</span></div>
+      <div class="relative p-3 rounded-lg bg-slate-950 border border-slate-800">
+        <button type="button" data-info="m_pboc" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+        <div class="font-semibold text-slate-200 mb-1 pr-5">央行住户/其他存款 <span class="text-[10px] text-emerald-400 font-normal">[${esc(pboc.status === 'ok' ? '自动同步' : '基线')}]</span></div>
         ${pbocHtml}
         <a href="${esc(pbocBase.source_url)}" target="_blank" class="text-indigo-400 underline mt-1 inline-block">央行金融统计报告</a>
       </div>
     `;
 
-    if (DATA.qvix.history && DATA.qvix.history.length > 0 && window.echarts) {
-      const chart = echarts.init(document.getElementById('qvixChart'));
-      chart.setOption({
-        grid: { left: 36, right: 12, top: 14, bottom: 24 },
+    // 增量资金情绪趋势弹窗
+    const sentModal = document.getElementById('sentimentModal');
+    let sentChartInst = null;
+    let activeSentRange = '3m';
+    const renderSentChart = () => {
+      const arr = DATA.sentiment_history || [];
+      if (!arr.length || !window.echarts) return;
+      if (!sentChartInst) sentChartInst = echarts.init(document.getElementById('sentimentChart'));
+      const opt = RANGE_OPTS.find(o => o.id === activeSentRange) || RANGE_OPTS[1];
+      const startPct = calcZoomStartPct(arr.length, opt.days);
+      sentChartInst.setOption({
+        animation: false,
         tooltip: { trigger: 'axis' },
-        xAxis: { type: 'category', data: DATA.qvix.history.map(x => x.date), axisLabel: { color: '#94a3b8', fontSize: 10 } },
-        yAxis: { type: 'value', scale: true, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
-        series: [{ type: 'line', smooth: true, data: DATA.qvix.history.map(x => x.close), lineStyle: { color: '#fb7185', width: 2 }, areaStyle: { color: 'rgba(251,113,133,0.12)' } }]
-      });
-    } else {
-      document.getElementById('qvixChart').innerHTML = '<div class="h-full flex items-center justify-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-lg">QVIX 数据暂未加载（将在云端或网络恢复后自动渲染近 30 日走势图）</div>';
+        grid: { left: 40, right: 16, top: 20, bottom: 48 },
+        xAxis: { type: 'category', data: arr.map(x => x[0]), axisLabel: { color: '#94a3b8', fontSize: 10 } },
+        yAxis: { type: 'value', min: 0, max: 100, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+        dataZoom: [
+          { type: 'inside', start: startPct, end: 100 },
+          { type: 'slider', bottom: 4, height: 20, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 10 } }
+        ],
+        series: [{
+          name: '情绪合成得分',
+          type: 'line',
+          showSymbol: false,
+          data: arr.map(x => x[1]),
+          lineStyle: { color: '#fbbf24', width: 2 },
+          areaStyle: { color: 'rgba(251,191,36,0.12)' },
+          markLine: { silent: true, symbol: 'none', data: [{ yAxis: 60, lineStyle: { color: '#fb7185', type: 'dashed' } }, { yAxis: 40, lineStyle: { color: '#34d399', type: 'dashed' } }] }
+        }]
+      }, true);
+      renderRangeBtns('sentRangeBtns', activeSentRange, (r) => { activeSentRange = r; renderSentChart(); });
+    };
+    const sentCard = document.getElementById('sentimentKpiCard');
+    if (sentCard) {
+      sentCard.onclick = () => {
+        sentModal.classList.remove('hidden');
+        sentModal.classList.add('flex');
+        setTimeout(() => { renderSentChart(); sentChartInst && sentChartInst.resize(); }, 20);
+      };
     }
+    document.getElementById('sentModalClose').onclick = () => { sentModal.classList.add('hidden'); sentModal.classList.remove('flex'); };
+    sentModal.onclick = (e) => { if (e.target === sentModal) document.getElementById('sentModalClose').click(); };
+
+    window.addEventListener('resize', () => {
+      [etfChartInst, volChartInst, northChartInst, brokerChartInst, sentChartInst].forEach(c => c && c.resize());
+    });
   </script>
 </body>
 </html>
