@@ -86,12 +86,69 @@ MONTHLY_BASELINES = {
         "new_filed_count": 651,
         "new_filed_yi": 152.21,
         "source_url": "https://wap.eastmoney.com/a/202611253939516385.html",
+        "history": [
+            ["2024-11", 5.23, 19.9, None, 492, 111.55],
+            ["2024-12", 5.21, 19.91, -0.02, 763, 211.14],
+            ["2025-02", 5.24, 19.93, 0.03, 561, 152.11],
+            ["2025-03", 5.25, 19.97, 0.01, 1072, 329.78],
+            ["2025-04", 5.51, 20.22, 0.26, 1189, 366.95],
+            ["2025-05", 5.54, 20.27, 0.03, 880, 438.91],
+            ["2025-06", 5.56, 20.26, 0.02, 1131, 299.83],
+            ["2025-07", 5.88, 20.68, 0.32, 1313, 792.81],
+            ["2025-08", 5.93, 20.73, 0.05, 1171, 428.54],
+            ["2025-09", 5.97, 20.74, 0.04, 1048, 368.21],
+            ["2025-10", 7.01, 22.05, 1.04, 995, 429.2],
+            ["2025-11", 7.04, 22.09, 0.03, 1285, 477.26],
+            ["2025-12", 7.08, 22.15, 0.04, 1397, 541.74],
+            ["2026-01", 7.26, 22.44, 0.18, 687, 276.86],
+            ["2026-02", 7.35, 22.6, 0.09, 1371, 618.97],
+            ["2026-03", 7.46, 22.72, 0.11, 1686, 822.51],
+            ["2026-04", 7.85, 23.46, 0.39, 1683, 644.51],
+            ["2026-05", 7.92, 23.53, 0.07, 1101, 377.89],
+            ["2026-06", 8.03, 23.66, 0.11, 1466, 719.35],
+            ["2026-07", 9.1, 25.73, 1.07, 1763, 728.09],
+            ["2026-08", 9.08, 25.75, -0.02, 1205, 350.61],
+            ["2026-09", 9.13, 25.83, 0.05, 1058, 245.97],
+            ["2026-10", 8.26, 25.22, -0.87, 651, 152.21],
+        ],
     },
     "pboc_nonbank_deposit": {
         "period": "2026年1-10月累计",
         "nonbank_deposit_trillion": 5.99,
         "household_deposit_trillion": 8.47,
         "source_url": "https://wap.eastmoney.com/a/202611133930962366.html",
+        "history": [
+            ["2024-05", 144.12, 6.37, 293.26, 13.62],
+            ["2024-06", 146.26, 5.55, 295.72, -12.86],
+            ["2024-07", 145.93, 6.2, 294.92, 11.63],
+            ["2024-08", 146.64, 6.75, 297.14, 9.02],
+            ["2024-09", 148.84, 6.52, 300.88, -3.49],
+            ["2024-10", 148.27, 7.11, 301.48, 9.15],
+            ["2024-11", 149.06, 7.26, 303.65, 1.98],
+            ["2024-12", 151.25, 5.58, 302.25, -23.08],
+            ["2025-01", 156.77, 5.96, 306.55, 6.72],
+            ["2025-02", 157.38, 7.21, 310.97, 21.08],
+            ["2025-03", 160.47, 6.44, 315.22, -10.66],
+            ["2025-04", 159.08, 6.81, 314.78, 5.7],
+            ["2025-05", 159.55, 7.69, 316.96, 12.98],
+            ["2025-06", 162.03, 6.88, 320.17, -10.61],
+            ["2025-07", 160.91, 7.65, 320.67, 11.16],
+            ["2025-08", 161.02, 7.83, 322.73, 2.48],
+            ["2025-09", 163.98, 6.99, 324.94, -10.77],
+            ["2025-10", 162.64, 7.71, 325.55, 10.33],
+            ["2025-11", 163.31, 7.67, 326.96, -0.6],
+            ["2025-12", 165.89, 6.28, 328.64, -18.06],
+            ["2026-01", 168.04, 7.87, 336.77, 25.31],
+            ["2026-02", 171.15, 7.52, 337.94, -4.46],
+            ["2026-03", 173.59, 6.78, 342.41, -9.82],
+            ["2026-04", 171.65, 7.52, 342.68, 10.86],
+            ["2026-05", 171.54, 8.23, 344.45, 9.46],
+            ["2026-06", 173.48, 7.29, 346.44, -11.38],
+            ["2026-07", 172.86, 8.28, 346.47, 13.47],
+            ["2026-08", 172.89, 8.38, 347.67, 1.32],
+            ["2026-09", 175.3, 7.95, 349.45, -5.2],
+            ["2026-10", 174.38, 9.35, 350.65, 17.68],
+        ],
     },
 }
 
@@ -178,32 +235,44 @@ def fetch_tencent_quotes(codes: list[str], timeout: int = 10) -> dict[str, dict[
     return out
 
 
-def _fetch_sse_50etf_atm_iv(date_str_yyyymmdd: str) -> tuple[str, float] | None:
-    """用上交所官方期权风险指标(option_risk_indicator_sse)计算当日50ETF近次月平值认购/认沽平均IV."""
+def _fetch_sse_50etf_atm_iv(date_str_yyyymmdd: str, timeout: int = 8) -> tuple[str, float] | None:
+    """直连上交所 HTTPS 期权风险指标接口，计算当日50ETF近次月平值认购/认沽平均IV."""
     try:
-        import akshare as ak  # type: ignore
+        url = (
+            "https://query.sse.com.cn/commonQuery.do"
+            f"?isPagination=false&trade_date={date_str_yyyymmdd}"
+            "&sqlId=SSE_ZQPZ_YSP_GGQQZSXT_YSHQ_QQFXZB_DATE_L&contractSymbol="
+        )
+        hdrs = {**HEADERS, "Referer": "https://www.sse.com.cn/"}
+        with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=timeout) as resp:
+            rows = json.loads(resp.read().decode("utf-8")).get("result") or []
+        if not rows:
+            return None
 
-        df = ak.option_risk_indicator_sse(date=date_str_yyyymmdd)
-        if df is None or df.empty:
-            return None
-        sub = df[df["CONTRACT_ID"].astype(str).str.startswith("510050") & (df["IMPLC_VOLATLTY"] > 0)].copy()
-        if sub.empty:
-            return None
-        sub["ym"] = sub["CONTRACT_ID"].astype(str).str.slice(7, 11)
-        yms = sorted(sub["ym"].unique())[:2]
-        month_ivs: list[float] = []
-        for ym in yms:
-            m = sub[sub["ym"] == ym]
-            calls = m[m["DELTA_VALUE"] > 0].copy()
-            puts = m[m["DELTA_VALUE"] < 0].copy()
-            if calls.empty or puts.empty:
+        by_ym: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+        for r in rows:
+            cid = str(r.get("CONTRACT_ID", ""))
+            if not cid.startswith("510050") or len(cid) < 11:
                 continue
-            calls["dist"] = (calls["DELTA_VALUE"] - 0.5).abs()
-            puts["dist"] = (puts["DELTA_VALUE"].abs() - 0.5).abs()
-            c_iv = float(calls.nsmallest(1, "dist")["IMPLC_VOLATLTY"].iloc[0])
-            p_iv = float(puts.nsmallest(1, "dist")["IMPLC_VOLATLTY"].iloc[0])
-            if c_iv > 0 and p_iv > 0:
-                month_ivs.append((c_iv + p_iv) / 2.0 * 100.0)
+            iv = _safe_float(r.get("IMPLC_VOLATLTY"))
+            delta = _safe_float(r.get("DELTA_VALUE"))
+            if iv is None or iv <= 0 or delta is None:
+                continue
+            ym = cid[7:11]
+            calls, puts = by_ym.setdefault(ym, ([], []))
+            if delta > 0:
+                calls.append((abs(delta - 0.5), iv))
+            elif delta < 0:
+                puts.append((abs(abs(delta) - 0.5), iv))
+
+        month_ivs: list[float] = []
+        for ym in sorted(by_ym)[:2]:
+            calls, puts = by_ym[ym]
+            if not calls or not puts:
+                continue
+            c_iv = min(calls, key=lambda x: x[0])[1]
+            p_iv = min(puts, key=lambda x: x[0])[1]
+            month_ivs.append((c_iv + p_iv) / 2.0 * 100.0)
         if not month_ivs:
             return None
         fmt_d = f"{date_str_yyyymmdd[:4]}-{date_str_yyyymmdd[4:6]}-{date_str_yyyymmdd[6:8]}"
@@ -221,7 +290,7 @@ def fetch_qvix_akshare(years: int = 10) -> dict[str, Any]:
 
     try:
         req = urllib.request.Request("http://1.optbbs.com/d/csv/d/k.csv", headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with urllib.request.urlopen(req, timeout=25) as resp:
             raw = resp.read().decode("gbk", errors="ignore")
         reader = csv.reader(io.StringIO(raw))
         next(reader, None)
@@ -272,7 +341,10 @@ def fetch_qvix_akshare(years: int = 10) -> dict[str, Any]:
     latest_d, latest_v = history[-1]
     source_desc = "1.optbbs.com"
     if backfilled_from:
-        source_desc = f"1.optbbs.com(至{optbbs_last_date}) + 上交所50ETF期权ATM IV续接({backfilled_from}起)"
+        if optbbs_last_date:
+            source_desc = f"1.optbbs.com(至{optbbs_last_date}) + 上交所50ETF期权ATM IV续接({backfilled_from}起)"
+        else:
+            source_desc = f"上交所50ETF期权ATM IV({backfilled_from}起)"
     return {
         "status": "ok",
         "source": source_desc,
@@ -634,25 +706,37 @@ def fetch_hsgt_postmarket(years: int = 10, timeout: int = 12) -> dict[str, Any]:
         return {"status": "degraded", "message": str(exc), "hgt_latest": {}, "sgt_latest": {}, "north_latest": {}, "history": []}
 
 
-def fetch_macro_money_supply() -> dict[str, Any]:
-    """模块补齐：AKShare macro_china_money_supply 拉取央行 M1/M2 月度数据及历史序列."""
+def fetch_macro_money_supply(timeout: int = 10) -> dict[str, Any]:
+    """直连东方财富数据中心拉取央行 M1/M2 月度数据及近10年历史序列（规避 AKShare 版本更名）."""
     try:
-        import akshare as ak  # type: ignore
-
-        df = ak.macro_china_money_supply()
-        if df is None or df.empty:
+        qs = urllib.parse.urlencode({
+            "columns": "REPORT_DATE,TIME,BASIC_CURRENCY,BASIC_CURRENCY_SAME,CURRENCY,CURRENCY_SAME",
+            "pageNumber": "1",
+            "pageSize": "500",
+            "sortColumns": "REPORT_DATE",
+            "sortTypes": "-1",
+            "source": "WEB",
+            "client": "WEB",
+            "reportName": "RPT_ECONOMY_CURRENCY_SUPPLY",
+        })
+        url = f"https://datacenter-web.eastmoney.com/api/data/v1/get?{qs}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=HEADERS), timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        rows = ((payload.get("result") or {}).get("data")) or []
+        if not rows:
             return {"status": "degraded", "message": "货币供应量返回为空", "latest": {}, "history": []}
+
         rows_hist: list[list[Any]] = []
-        for _, r in df.iterrows():
-            raw_m = str(r.get("月份", ""))
+        for r in rows:
+            raw_m = str(r.get("TIME", ""))
             m_match = re.search(r"(\d{4})\D+(\d{1,2})", raw_m)
             if not m_match:
                 continue
             m_iso = f"{m_match.group(1)}-{int(m_match.group(2)):02d}"
-            m2_yi = _safe_float(r.get("货币和准货币(M2)-数量(亿元)"))
-            m1_yi = _safe_float(r.get("货币(M1)-数量(亿元)"))
-            m2_yoy = _safe_float(r.get("货币和准货币(M2)-同比增长"))
-            m1_yoy = _safe_float(r.get("货币(M1)-同比增长"))
+            m2_yi = _safe_float(r.get("BASIC_CURRENCY"))
+            m1_yi = _safe_float(r.get("CURRENCY"))
+            m2_yoy = _safe_float(r.get("BASIC_CURRENCY_SAME"))
+            m1_yoy = _safe_float(r.get("CURRENCY_SAME"))
             if m2_yi is None or m1_yi is None:
                 continue
             scissors = round(m1_yoy - m2_yoy, 2) if (m1_yoy is not None and m2_yoy is not None) else None
@@ -667,16 +751,16 @@ def fetch_macro_money_supply() -> dict[str, Any]:
         rows_hist.sort(key=lambda x: x[0])
         rows_hist = rows_hist[-120:]  # 近10年月度
 
-        row = df.iloc[0]
-        m2_yi = _safe_float(row.get("货币和准货币(M2)-数量(亿元)"), 0.0) or 0.0
-        m1_yi = _safe_float(row.get("货币(M1)-数量(亿元)"), 0.0) or 0.0
-        m2_yoy = _safe_float(row.get("货币和准货币(M2)-同比增长"))
-        m1_yoy = _safe_float(row.get("货币(M1)-同比增长"))
+        row = rows[0]
+        m2_yi = _safe_float(row.get("BASIC_CURRENCY"), 0.0) or 0.0
+        m1_yi = _safe_float(row.get("CURRENCY"), 0.0) or 0.0
+        m2_yoy = _safe_float(row.get("BASIC_CURRENCY_SAME"))
+        m1_yoy = _safe_float(row.get("CURRENCY_SAME"))
         scissors = round(m1_yoy - m2_yoy, 2) if (m1_yoy is not None and m2_yoy is not None) else None
         return {
             "status": "ok",
             "latest": {
-                "month": str(row.get("月份", "")),
+                "month": str(row.get("TIME", "")),
                 "m2_trillion": round(m2_yi / 10000.0, 2),
                 "m2_yoy": round(m2_yoy, 2) if m2_yoy is not None else None,
                 "m1_trillion": round(m1_yi / 10000.0, 2),
@@ -970,7 +1054,7 @@ def _extract_pdf_text(pdf_bytes: bytes) -> str:
         return ""
 
 
-def fetch_amac_private_securities(max_months: int = 24, timeout: int = 10) -> dict[str, Any]:
+def fetch_amac_private_securities(max_months: int = 24, timeout: int = 6) -> dict[str, Any]:
     """直连中基协官网抓取私募基金管理人登记及产品备案月报 PDF，构建最新及多年度私募证券规模序列."""
     baseline = MONTHLY_BASELINES["amac_private_securities"]
     base_url = "https://www.amac.org.cn/sjtj/tjbg/smjj/"
@@ -1070,7 +1154,7 @@ def fetch_amac_private_securities(max_months: int = 24, timeout: int = 10) -> di
             "history": history,
         }
     except Exception:
-        return {**baseline, "status": "baseline", "source": "静态基线兜底", "history": []}
+        return {**baseline, "status": "baseline", "source": "静态基线兜底"}
 
 
 def fetch_pboc_deposit() -> dict[str, Any]:
@@ -1081,7 +1165,7 @@ def fetch_pboc_deposit() -> dict[str, Any]:
 
         df = ak.macro_rmb_deposit()
         if df is None or df.empty:
-            return {"status": "baseline", "source": "静态基线兜底", "baseline_nonbank": baseline, "history": []}
+            return {"status": "baseline", "source": "静态基线兜底", "baseline_nonbank": baseline, "history": baseline.get("history", [])}
         df = df.sort_values("月份").reset_index(drop=True)
         history: list[list[Any]] = []
         for _, r in df.iterrows():
@@ -1133,7 +1217,7 @@ def fetch_pboc_deposit() -> dict[str, Any]:
         }
     except Exception:
         pass
-    return {"status": "baseline", "source": "静态基线兜底", "baseline_nonbank": baseline, "history": []}
+    return {"status": "baseline", "source": "静态基线兜底", "baseline_nonbank": baseline, "history": baseline.get("history", [])}
 
 
 def fetch_tencent_kline_10y(code: str, live_quote: dict[str, Any] | None = None, years: int = 10, timeout: int = 8) -> list[list[Any]]:
