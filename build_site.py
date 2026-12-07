@@ -157,6 +157,7 @@ def fetch_tencent_quotes(codes: list[str], timeout: int = 10) -> dict[str, dict[
 
         iopv = _safe_float(f[78]) if len(f) > 78 and f[78] else None
         iopv_premium_pct = _safe_float(f[77]) if len(f) > 77 and f[77] else None
+        prev_nav = _safe_float(f[81]) if len(f) > 81 and f[81] else None
         outer_vol = _safe_float(f[7], 0.0) or 0.0
         inner_vol = _safe_float(f[8], 0.0) or 0.0
         tot_io = outer_vol + inner_vol
@@ -164,6 +165,7 @@ def fetch_tencent_quotes(codes: list[str], timeout: int = 10) -> dict[str, dict[
         out[code] = {
             "price": round(price, 4),
             "prev_close": round(prev_close, 4),
+            "prev_nav": round(prev_nav, 4) if (prev_nav is not None and prev_nav > 0) else None,
             "pct_chg": round(pct, 2),
             "high": round(high, 4),
             "low": round(low, 4),
@@ -1211,6 +1213,56 @@ def fetch_tencent_minute(code: str, timeout: int = 8) -> dict[str, Any]:
         return {"date": "", "bars": []}
 
 
+def _attach_minute_iopv(
+    etf_min: dict[str, Any],
+    idx_min: dict[str, Any] | None,
+    prev_nav: float | None,
+    idx_prev_close: float | None,
+    live_iopv: float | None,
+) -> dict[str, Any]:
+    """将对应跟踪指数分时折算并校准到实时 IOPV，为 ETF 分时每分钟附带 [iopv, spread_bps]."""
+    bars = [list(b[:4]) for b in (etf_min.get("bars") or [])]
+    if not bars or not idx_min or not prev_nav or prev_nav <= 0 or not idx_prev_close or idx_prev_close <= 0:
+        return {"date": etf_min.get("date", ""), "bars": bars}
+    if etf_min.get("date") and idx_min.get("date") and etf_min["date"] != idx_min["date"]:
+        return {"date": etf_min.get("date", ""), "bars": bars}
+    idx_map = {b[0]: b[1] for b in (idx_min.get("bars") or []) if len(b) >= 2 and b[1] > 0}
+    raw_iopvs: list[float | None] = []
+    last_raw: float | None = None
+    last_ip: float | None = None
+    for b in bars:
+        ip = idx_map.get(b[0])
+        if ip and ip > 0:
+            last_ip = ip
+        elif last_ip and last_ip > 0:
+            ip = last_ip
+        if ip and ip > 0:
+            val = prev_nav * (ip / idx_prev_close)
+            raw_iopvs.append(val)
+            last_raw = val
+        else:
+            raw_iopvs.append(None)
+
+    drift_ratio = 1.0
+    if live_iopv and live_iopv > 0 and last_raw and last_raw > 0:
+        cand = live_iopv / last_raw
+        if abs(cand - 1.0) < 0.03:
+            drift_ratio = cand
+
+    n = len(bars)
+    out_bars: list[list[Any]] = []
+    for i, b in enumerate(bars):
+        raw_v = raw_iopvs[i]
+        if raw_v is not None and raw_v > 0:
+            factor = 1.0 + (drift_ratio - 1.0) * (i / max(1, n - 1))
+            iopv_v = round(raw_v * factor, 4)
+            spread_bp = round((b[1] - iopv_v) / iopv_v * 10000.0, 1)
+            out_bars.append([b[0], b[1], b[2], b[3], iopv_v, spread_bp])
+        else:
+            out_bars.append(b)
+    return {"date": etf_min.get("date", ""), "bars": out_bars}
+
+
 def fetch_us_etf_10y(symbol: str, years: int = 10) -> list[list[Any]]:
     """通过 AKShare stock_us_daily 拉取美股 ETF 近10年收盘价 [[date, close], ...]."""
     try:
@@ -1585,6 +1637,7 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         # 并行拉取：8只ETF分时与10年K线、6只宽基指数10年K线、搜狐两市10年成交额、证券ETF10年K线、海外ETF10年历史、及全部扩展模块
         etf_kline_futs = {e["code"]: pool.submit(fetch_tencent_kline_10y, e["code"], quotes.get(e["code"])) for e in CORE_ETFS}
         etf_min_futs = {e["code"]: pool.submit(fetch_tencent_minute, e["code"]) for e in CORE_ETFS}
+        idx_min_futs = {e["index_code"]: pool.submit(fetch_tencent_minute, e["index_code"]) for e in CORE_ETFS if e["index_code"]}
         idx_kline_futs = {e["index_code"]: pool.submit(fetch_tencent_kline_10y, e["index_code"], quotes.get(e["index_code"])) for e in CORE_ETFS if e["index_code"]}
         sh_fut = pool.submit(fetch_tencent_kline_10y, "sh000001", quotes.get("sh000001"))
         sh_amt_fut = pool.submit(fetch_sohu_index_turnover_10y, "zs_000001")
@@ -1606,6 +1659,7 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
 
         etf_klines = {c: f.result() for c, f in etf_kline_futs.items()}
         etf_minutes = {c: f.result() for c, f in etf_min_futs.items()}
+        idx_minutes = {c: f.result() for c, f in idx_min_futs.items()}
         idx_klines = {c: f.result() for c, f in idx_kline_futs.items()}
         sh_bars = sh_fut.result()
         sh_turnover_10y = sh_amt_fut.result()
@@ -1667,13 +1721,26 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         q = quotes.get(e["code"])
         if not q:
             continue
+        idx_q = quotes.get(e["index_code"]) if e["index_code"] else None
+        prev_nav = q.get("prev_nav") or q["prev_close"]
+        idx_prev_close = idx_q["prev_close"] if idx_q else None
+        minute_pack = _attach_minute_iopv(
+            etf_minutes.get(e["code"], {"date": "", "bars": []}),
+            idx_minutes.get(e["index_code"]) if e["index_code"] else None,
+            prev_nav=prev_nav,
+            idx_prev_close=idx_prev_close,
+            live_iopv=q.get("iopv"),
+        )
         etf_charts[e["code"]] = {
             "name": e["name"],
+            "index_code": e["index_code"],
             "prev_close": q["prev_close"],
-            "minute": etf_minutes.get(e["code"], {"date": "", "bars": []}),
+            "prev_nav": prev_nav,
+            "live_iopv": q.get("iopv"),
+            "idx_prev_close": idx_prev_close,
+            "minute": minute_pack,
             "daily": etf_klines.get(e["code"], []),
         }
-        idx_q = quotes.get(e["index_code"]) if e["index_code"] else None
         spread_bps = None
         spread_method = ""
         hint = "中性"
@@ -2046,12 +2113,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-1.5 text-xs">
               <span id="etfChartTitle" class="font-semibold text-indigo-300"></span>
-              <button type="button" id="btnEtfMin" class="px-2 py-0.5 rounded bg-indigo-600 text-white">分时(涨跌+净值)</button>
+              <button type="button" id="btnEtfMin" class="px-2 py-0.5 rounded bg-indigo-600 text-white">分时(现价+IOPV+折溢价)</button>
               <button type="button" id="btnEtfDay" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700">日K线(涨跌+净值)</button>
             </div>
             <div class="flex flex-wrap gap-1 text-[11px]" id="etfRangeBtns"></div>
           </div>
-          <div id="etfChart" class="w-full h-72"></div>
+          <div id="etfChart" class="w-full h-96"></div>
         </div>
       </div>
 
@@ -2221,7 +2288,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       },
       sec1: {
         title: '1. ETF IOPV 折溢价、主动买卖与持有人结构',
-        body: '<p>盘中监控 6 只核心宽基 + 2 只场内货基的实时折溢价(bp)、外盘主动净买占比与成交额；盘后同步上交所与深交所(159915)每日真实份额增减(Δ亿份)，并自动抓取最新定期报告的机构/个人/内部(含联接基金)持有比例。</p><p>下方图表左轴显示涨跌比例(%)、右轴显示净值/价格(元)，支持分时与最长 10 年日 K 线拉伸。</p>'
+        body: '<p>盘中监控 6 只核心宽基 + 2 只场内货基的实时折溢价(bp)、外盘主动净买占比与成交额；盘后同步上交所与深交所(159915)每日真实份额增减(Δ亿份)，并自动抓取最新定期报告的机构/个人/内部(含联接基金)持有比例。</p><p>下方分时图将<b>ETF 现价（蓝线）</b>与<b>实际参考净值 IOPV（粉线，按跟踪指数分时折算并校准到实时IOPV）</b>同屏叠加，并在中层子图实时绘制每分钟<b>IOPV 折溢价(bp)</b>（红溢绿折），一眼识别盘中申赎套利与机构脉冲；日K线支持最长 10 年拉伸。</p>'
       },
       sec2: {
         title: '2. 中国版 VIX 与宽基滚动波动率',
@@ -2738,7 +2805,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const prevClose = pack.prev_close > 0 ? pack.prev_close : bars[0][1];
         const pcts = bars.map(b => +((b[1] - prevClose) / prevClose * 100).toFixed(2));
         const avgPcts = bars.map(b => +((b[2] - prevClose) / prevClose * 100).toFixed(2));
-        const allP = pcts.concat(avgPcts);
+        const hasIopv = bars.some(b => b.length >= 6 && b[4] !== null && b[4] !== undefined);
+        const iopvPcts = hasIopv ? bars.map(b => (b.length >= 6 && b[4] != null) ? +((b[4] - prevClose) / prevClose * 100).toFixed(2) : null) : [];
+        const allP = pcts.concat(avgPcts).concat(iopvPcts.filter(x => x !== null));
         const rawMin = Math.min(...allP, -0.05);
         const rawMax = Math.max(...allP, 0.05);
         const pad = Math.max((rawMax - rawMin) * 0.12, 0.05);
@@ -2746,36 +2815,73 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const pMax = +(rawMax + pad).toFixed(2);
         const vMin = +(prevClose * (1 + pMin / 100)).toFixed(4);
         const vMax = +(prevClose * (1 + pMax / 100)).toFixed(4);
+        const times = bars.map(b => b[0]);
 
-        etfChartInst.setOption({
-          animation: false,
-          tooltip: {
-            trigger: 'axis',
-            axisPointer: { type: 'cross' },
-            formatter: (params) => {
-              const idx = params[0]?.dataIndex ?? 0;
-              const b = bars[idx];
-              if (!b) return '';
-              return `${b[0]}<br/>现价: <b>${b[1]}</b> (<span style="color:${pcts[idx] >= 0 ? '#fb7185' : '#34d399'}">${pcts[idx] >= 0 ? '+' : ''}${pcts[idx]}%</span>)<br/>均价: ${b[2]} (${avgPcts[idx] >= 0 ? '+' : ''}${avgPcts[idx]}%)<br/>分钟成交: ${b[3]}万`;
-            }
-          },
-          axisPointer: { link: [{ xAxisIndex: 'all' }] },
-          grid: [{ left: 50, right: 50, top: 22, height: '52%' }, { left: 50, right: 50, top: '76%', height: '16%' }],
-          xAxis: [
-            { type: 'category', data: bars.map(b => b[0]), axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
-            { type: 'category', gridIndex: 1, data: bars.map(b => b[0]), axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
-          ],
-          yAxis: [
-            { name: '涨跌%', nameTextStyle: { color: '#94a3b8', fontSize: 9 }, min: pMin, max: pMax, axisLabel: { color: '#94a3b8', fontSize: 10, formatter: (v) => v.toFixed(2) + '%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
-            { name: '净值/价', nameTextStyle: { color: '#38bdf8', fontSize: 9 }, min: vMin, max: vMax, axisLabel: { color: '#38bdf8', fontSize: 10, formatter: (v) => v.toFixed(3) }, splitLine: { show: false } },
-            { gridIndex: 1, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}万' }, splitLine: { show: false } }
-          ],
-          series: [
-            { name: '涨跌比例', type: 'line', yAxisIndex: 0, showSymbol: false, data: pcts, lineStyle: { color: '#38bdf8', width: 1.5 }, markLine: { silent: true, symbol: 'none', data: [{ yAxis: 0, lineStyle: { color: '#64748b', type: 'dashed' } }] } },
-            { name: '均价涨跌', type: 'line', yAxisIndex: 0, showSymbol: false, data: avgPcts, lineStyle: { color: '#fbbf24', width: 1, type: 'dashed' } },
-            { name: '成交额(万)', type: 'bar', xAxisIndex: 1, yAxisIndex: 2, data: bars.map(b => b[3]), itemStyle: { color: '#6366f1' } }
-          ]
-        }, true);
+        const tooltipFmt = (params) => {
+          const idx = params[0]?.dataIndex ?? 0;
+          const b = bars[idx];
+          if (!b) return '';
+          const iopvLine = (b.length >= 6 && b[4] != null)
+            ? `<br/>实际净值(IOPV): <b style="color:#f472b6">${b[4]}</b> (${iopvPcts[idx] >= 0 ? '+' : ''}${iopvPcts[idx]}%)<br/>盘中折溢价: <b style="color:${b[5] >= 0 ? '#fb7185' : '#34d399'}">${b[5] >= 0 ? '+' : ''}${b[5]} bp</b>`
+            : '';
+          return `${b[0]}<br/>现价: <b>${b[1]}</b> (<span style="color:${pcts[idx] >= 0 ? '#fb7185' : '#34d399'}">${pcts[idx] >= 0 ? '+' : ''}${pcts[idx]}%</span>)${iopvLine}<br/>均价: ${b[2]} (${avgPcts[idx] >= 0 ? '+' : ''}${avgPcts[idx]}%)<br/>分钟成交: ${b[3]}万`;
+        };
+
+        if (hasIopv) {
+          const spreadsBp = bars.map(b => (b.length >= 6 && b[5] != null) ? b[5] : null);
+          const spreadData = spreadsBp.map(v => v === null ? null : ({ value: v, itemStyle: { color: v >= 0 ? 'rgba(251,113,133,0.78)' : 'rgba(52,211,153,0.78)' } }));
+          etfChartInst.setOption({
+            animation: false,
+            legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 12, itemHeight: 8 },
+            tooltip: { trigger: 'axis', axisPointer: { type: 'cross' }, formatter: tooltipFmt },
+            axisPointer: { link: [{ xAxisIndex: 'all' }] },
+            grid: [
+              { left: 50, right: 50, top: 26, height: '42%' },
+              { left: 50, right: 50, top: '54%', height: '20%' },
+              { left: 50, right: 50, top: '80%', height: '13%' }
+            ],
+            xAxis: [
+              { type: 'category', data: times, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+              { type: 'category', gridIndex: 1, data: times, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+              { type: 'category', gridIndex: 2, data: times, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
+            ],
+            yAxis: [
+              { name: '涨跌%', nameTextStyle: { color: '#94a3b8', fontSize: 9 }, min: pMin, max: pMax, axisLabel: { color: '#94a3b8', fontSize: 10, formatter: (v) => v.toFixed(2) + '%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+              { name: '净值/价', nameTextStyle: { color: '#38bdf8', fontSize: 9 }, min: vMin, max: vMax, axisLabel: { color: '#38bdf8', fontSize: 10, formatter: (v) => v.toFixed(3) }, splitLine: { show: false } },
+              { gridIndex: 1, splitNumber: 2, name: '折溢价bp', nameTextStyle: { color: '#94a3b8', fontSize: 9 }, axisLabel: { color: '#94a3b8', fontSize: 9 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+              { gridIndex: 2, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}万' }, splitLine: { show: false } }
+            ],
+            series: [
+              { name: 'ETF现价', type: 'line', yAxisIndex: 0, showSymbol: false, data: pcts, lineStyle: { color: '#38bdf8', width: 1.6 }, markLine: { silent: true, symbol: 'none', data: [{ yAxis: 0, lineStyle: { color: '#64748b', type: 'dashed' } }] } },
+              { name: '实际净值(IOPV)', type: 'line', yAxisIndex: 0, showSymbol: false, connectNulls: true, data: iopvPcts, lineStyle: { color: '#f472b6', width: 1.6 } },
+              { name: '分时均价', type: 'line', yAxisIndex: 0, showSymbol: false, data: avgPcts, lineStyle: { color: '#fbbf24', width: 1, type: 'dashed' } },
+              { name: '折溢价(bp)', type: 'bar', xAxisIndex: 1, yAxisIndex: 2, data: spreadData, markLine: { silent: true, symbol: 'none', data: [{ yAxis: 0, lineStyle: { color: '#64748b', type: 'dashed' } }] } },
+              { name: '成交额(万)', type: 'bar', xAxisIndex: 2, yAxisIndex: 3, data: bars.map(b => b[3]), itemStyle: { color: '#6366f1' } }
+            ]
+          }, true);
+        } else {
+          etfChartInst.setOption({
+            animation: false,
+            legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 }, itemWidth: 12, itemHeight: 8 },
+            tooltip: { trigger: 'axis', axisPointer: { type: 'cross' }, formatter: tooltipFmt },
+            axisPointer: { link: [{ xAxisIndex: 'all' }] },
+            grid: [{ left: 50, right: 50, top: 26, height: '52%' }, { left: 50, right: 50, top: '80%', height: '14%' }],
+            xAxis: [
+              { type: 'category', data: times, axisLabel: { show: false }, axisLine: { lineStyle: { color: '#334155' } } },
+              { type: 'category', gridIndex: 1, data: times, axisLabel: { color: '#94a3b8', fontSize: 10 }, axisLine: { lineStyle: { color: '#334155' } } }
+            ],
+            yAxis: [
+              { name: '涨跌%', nameTextStyle: { color: '#94a3b8', fontSize: 9 }, min: pMin, max: pMax, axisLabel: { color: '#94a3b8', fontSize: 10, formatter: (v) => v.toFixed(2) + '%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+              { name: '净值/价', nameTextStyle: { color: '#38bdf8', fontSize: 9 }, min: vMin, max: vMax, axisLabel: { color: '#38bdf8', fontSize: 10, formatter: (v) => v.toFixed(3) }, splitLine: { show: false } },
+              { gridIndex: 1, splitNumber: 2, axisLabel: { color: '#64748b', fontSize: 9, formatter: '{value}万' }, splitLine: { show: false } }
+            ],
+            series: [
+              { name: 'ETF现价', type: 'line', yAxisIndex: 0, showSymbol: false, data: pcts, lineStyle: { color: '#38bdf8', width: 1.6 }, markLine: { silent: true, symbol: 'none', data: [{ yAxis: 0, lineStyle: { color: '#64748b', type: 'dashed' } }] } },
+              { name: '分时均价', type: 'line', yAxisIndex: 0, showSymbol: false, data: avgPcts, lineStyle: { color: '#fbbf24', width: 1, type: 'dashed' } },
+              { name: '成交额(万)', type: 'bar', xAxisIndex: 1, yAxisIndex: 2, data: bars.map(b => b[3]), itemStyle: { color: '#6366f1' } }
+            ]
+          }, true);
+        }
       } else {
         const bars = pack.daily || [];
         dayBarsRef = bars;
@@ -3265,6 +3371,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           const turnoverYi = isOverseas ? +(turnoverRaw / 1e8).toFixed(2) : +(turnoverRaw / 10000).toFixed(2);
           const iopvRaw = f.length > 78 && f[78] ? safeFloat(f[78], null) : null;
           const iopvPremRaw = f.length > 77 && f[77] ? safeFloat(f[77], null) : null;
+          const prevNavRaw = f.length > 81 && f[81] ? safeFloat(f[81], null) : null;
           const outerVol = safeFloat(f[7], 0) ?? 0;
           const innerVol = safeFloat(f[8], 0) ?? 0;
           const totIo = outerVol + innerVol;
@@ -3272,6 +3379,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           out[code] = {
             price: +price.toFixed(4),
             prev_close: +prevClose.toFixed(4),
+            prev_nav: (prevNavRaw !== null && prevNavRaw > 0) ? +prevNavRaw.toFixed(4) : null,
             open: +open.toFixed(4),
             vol_wan_lots: +(volLots / 10000).toFixed(2),
             pct_chg: +pct.toFixed(2),
@@ -3313,11 +3421,71 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return { date: fmtDate, bars };
     };
 
+    const attachMinuteIopvJS = (etfMin, idxMin, prevNav, idxPrevClose, liveIopv) => {
+      const bars = (etfMin?.bars || []).map(b => b.slice(0, 4));
+      if (!bars.length || !idxMin || !prevNav || prevNav <= 0 || !idxPrevClose || idxPrevClose <= 0) {
+        return { date: etfMin?.date || '', bars };
+      }
+      if (etfMin?.date && idxMin?.date && etfMin.date !== idxMin.date) {
+        return { date: etfMin.date, bars };
+      }
+      const idxMap = {};
+      for (const b of (idxMin.bars || [])) {
+        if (b.length >= 2 && b[1] > 0) idxMap[b[0]] = b[1];
+      }
+      const rawIopvs = [];
+      let lastRaw = null;
+      let lastIp = null;
+      for (const b of bars) {
+        let ip = idxMap[b[0]];
+        if (ip && ip > 0) {
+          lastIp = ip;
+        } else if (lastIp && lastIp > 0) {
+          ip = lastIp;
+        }
+        if (ip && ip > 0) {
+          const v = prevNav * (ip / idxPrevClose);
+          rawIopvs.push(v);
+          lastRaw = v;
+        } else {
+          rawIopvs.push(null);
+        }
+      }
+      let driftRatio = 1.0;
+      if (liveIopv && liveIopv > 0 && lastRaw && lastRaw > 0) {
+        const cand = liveIopv / lastRaw;
+        if (Math.abs(cand - 1.0) < 0.03) driftRatio = cand;
+      }
+      const n = bars.length;
+      const outBars = bars.map((b, i) => {
+        const rv = rawIopvs[i];
+        if (rv && rv > 0) {
+          const factor = 1.0 + (driftRatio - 1.0) * (i / Math.max(1, n - 1));
+          const iopvV = +(rv * factor).toFixed(4);
+          const spreadBp = +(((b[1] - iopvV) / iopvV) * 10000).toFixed(1);
+          return [b[0], b[1], b[2], b[3], iopvV, spreadBp];
+        }
+        return b;
+      });
+      return { date: etfMin?.date || '', bars: outBars };
+    };
+
+    const fetchEtfMinutePackJS = async (code) => {
+      const pack = (DATA.etf_charts || {})[code];
+      const idxCode = pack?.index_code || '';
+      const [minData, idxMinData] = await Promise.all([
+        fetchTencentMinuteJS(code),
+        idxCode ? fetchTencentMinuteJS(idxCode).catch(() => null) : Promise.resolve(null),
+      ]);
+      return { minData, idxMinData };
+    };
+
     const refreshActiveEtfMinute = async () => {
       if (!activeEtfCode) return;
-      const minData = await fetchTencentMinuteJS(activeEtfCode);
-      if (minData.bars && minData.bars.length && DATA.etf_charts && DATA.etf_charts[activeEtfCode]) {
-        DATA.etf_charts[activeEtfCode].minute = minData;
+      const { minData, idxMinData } = await fetchEtfMinutePackJS(activeEtfCode);
+      const pack = (DATA.etf_charts || {})[activeEtfCode];
+      if (minData.bars && minData.bars.length && pack) {
+        pack.minute = attachMinuteIopvJS(minData, idxMinData, pack.prev_nav || pack.prev_close, pack.idx_prev_close, pack.live_iopv);
         minuteFetchedAt[activeEtfCode] = Date.now();
         if (activeEtfMode === 'minute') renderEtfChart();
       }
@@ -3343,15 +3511,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const qtDate = parseQuoteDate(q.quote_time);
         if (qtDate && qtDate > latestADate) latestADate = qtDate;
 
+        const idxQ = e.index_code ? quotes[e.index_code] : null;
         const chartPack = (DATA.etf_charts || {})[e.code];
         if (chartPack) {
           if (q.prev_close > 0) chartPack.prev_close = q.prev_close;
+          if (q.prev_nav && q.prev_nav > 0) chartPack.prev_nav = q.prev_nav;
+          if (q.iopv && q.iopv > 0) chartPack.live_iopv = q.iopv;
+          if (idxQ && idxQ.prev_close > 0) chartPack.idx_prev_close = idxQ.prev_close;
           if (qtDate && q.open > 0 && q.high >= q.low && q.low > 0) {
             upsertDailySeries(chartPack.daily, qtDate, [qtDate, q.open, q.price, q.high, q.low, q.vol_wan_lots]);
           }
         }
-
-        const idxQ = e.index_code ? quotes[e.index_code] : null;
         let spreadBps = null;
         let spreadMethod = '';
         let hint = '中性';
@@ -3617,15 +3787,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       btnRefreshNowEl.textContent = '刷新中...';
       try {
         const codes = collectAllLiveCodes();
-        const [quotes, minData] = await Promise.all([
+        const [quotes, minPack] = await Promise.all([
           fetchTencentQuotesJS(codes),
-          activeEtfCode ? fetchTencentMinuteJS(activeEtfCode).catch(() => null) : Promise.resolve(null),
+          activeEtfCode ? fetchEtfMinutePackJS(activeEtfCode).catch(() => null) : Promise.resolve(null),
         ]);
-        if (minData && minData.bars && minData.bars.length && DATA.etf_charts && DATA.etf_charts[activeEtfCode]) {
-          DATA.etf_charts[activeEtfCode].minute = minData;
+        applyLiveQuotes(quotes);
+        const activePack = (DATA.etf_charts || {})[activeEtfCode];
+        if (minPack && minPack.minData && minPack.minData.bars && minPack.minData.bars.length && activePack) {
+          activePack.minute = attachMinuteIopvJS(
+            minPack.minData,
+            minPack.idxMinData,
+            activePack.prev_nav || activePack.prev_close,
+            activePack.idx_prev_close,
+            activePack.live_iopv
+          );
           minuteFetchedAt[activeEtfCode] = Date.now();
         }
-        applyLiveQuotes(quotes);
         if (activeEtfMode === 'minute') renderEtfChart();
         lastRefreshMs = Date.now();
         liveUpdatedEl.textContent = formatNowCST();
