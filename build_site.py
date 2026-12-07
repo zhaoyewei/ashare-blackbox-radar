@@ -1469,6 +1469,40 @@ def collect_data(base_dir: Path) -> dict[str, Any]:
         "pboc_deposit": pboc_res,
         "futures_basis": fut_basis_res,
         "monthly_baselines": MONTHLY_BASELINES,
+        "live_config": {
+            "core_etfs": [
+                {
+                    "code": e["code"],
+                    "name": e["name"],
+                    "index_code": e["index_code"],
+                    "category": e["category"],
+                    "url": e["url"],
+                }
+                for e in CORE_ETFS
+            ],
+            "overseas_etfs": [
+                {"code": o["code"], "name": o["name"], "market": o["market"]}
+                for o in OVERSEAS_ETFS
+            ],
+            "broker_proxies": [
+                {"code": b["code"], "name": b["name"]}
+                for b in BROKER_PROXIES
+            ],
+            "funds": [
+                {
+                    "fund_code": f["fund_code"],
+                    "name": f["name"],
+                    "style": f.get("style", ""),
+                    "equity_ratio": float(f.get("equity_ratio", 0.9)),
+                    "holdings_source": f["holdings_source"],
+                    "holdings": [
+                        {"code": h["code"], "name": h["name"], "weight": float(h["weight"])}
+                        for h in f["holdings"]
+                    ],
+                }
+                for f in resolved_funds
+            ],
+        },
     }
 
 
@@ -1486,14 +1520,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4 mb-6">
       <div>
         <h1 class="text-2xl font-bold text-white">A股停更指标全量云端监控台</h1>
-        <p class="text-sm text-slate-400 mt-1">
-          GitHub Actions 自动构建：<span id="updatedAt" class="text-emerald-400 font-mono"></span>
-          <a href="./data.json" target="_blank" class="ml-3 text-indigo-400 hover:underline">原始 JSON 接口</a>
+        <p class="text-sm text-slate-400 mt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span>底包构建：<span id="updatedAt" class="text-slate-300 font-mono"></span></span>
+          <span>盘中实时：<span id="liveUpdatedAt" class="text-emerald-400 font-mono">同步中...</span></span>
+          <a href="./data.json" target="_blank" class="text-indigo-400 hover:underline">原始 JSON 接口</a>
         </p>
       </div>
-      <span class="px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs">
-        交易时段每10分钟 + 盘后全量自动更新 · 全图支持10年历史拉伸
-      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900 border border-slate-700 text-xs">
+          <span id="liveStatusDot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+          <span class="text-slate-300">自动刷新</span>
+          <select id="refreshIntervalSelect" class="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none">
+            <option value="30000">30秒</option>
+            <option value="60000" selected>1分钟</option>
+            <option value="180000">3分钟</option>
+            <option value="300000">5分钟</option>
+            <option value="0">暂停</option>
+          </select>
+          <button type="button" id="btnRefreshNow" class="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] transition">立即刷新</button>
+        </div>
+        <span class="px-3 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs">
+          前端直连盘中实时 + 盘后全量底包 · 全图支持10年历史拉伸
+        </span>
+      </div>
     </div>
 
     <div class="grid grid-cols-2 lg:grid-cols-6 gap-3 mb-6" id="kpiCards"></div>
@@ -1770,34 +1819,80 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     };
 
     document.getElementById('updatedAt').textContent = DATA.updated_at;
+    const liveUpdatedEl = document.getElementById('liveUpdatedAt');
+    const liveDotEl = document.getElementById('liveStatusDot');
+    liveUpdatedEl.textContent = `${DATA.updated_at} (底包)`;
 
-    // KPI Cards
-    const s = DATA.summary;
-    const qvixText = DATA.qvix.latest ? DATA.qvix.latest.close : '待同步';
-    const hv20Text = s.avg_hv20_pct !== null && s.avg_hv20_pct !== undefined ? `${s.avg_hv20_pct}%` : '--';
-    const qvixSub = DATA.qvix.latest ? `QVIX(${DATA.qvix.latest.date}) · P20 ${s.avg_parkinson20_pct ?? '--'}%` : '20日滚动波动率代理';
-    const kpiDefs = [
-      { title: '增量资金情绪合成', val: s.sentiment_score ?? '--', sub: `${s.sentiment_label} · 点击看趋势 ↗`, color: 'text-amber-400', info: 'kpi_sent', clickable: true },
-      { title: '沪深两市总成交', val: `${s.total_a_turnover_yi}亿`, sub: `沪市 ${s.sh_turnover_yi}亿 · 深市 ${s.sz_turnover_yi}亿`, color: 'text-white', info: 'kpi_turnover' },
-      { title: '宽基平均折溢价', val: s.avg_spread_bps !== null ? `${s.avg_spread_bps} bp` : '--', sub: `宽基成交 ${s.broad_etf_turnover_yi} 亿`, color: cls(s.avg_spread_bps), info: 'kpi_spread' },
-      { title: '场内货基成交', val: `${s.money_etf_turnover_yi}亿`, sub: '蓄水池资金异动', color: 'text-indigo-400', info: 'kpi_money' },
-      { title: '港股中国ETF实时', val: fmtPct(s.hk_overseas_avg_pct), sub: `美股隔夜 ${fmtPct(s.us_overseas_avg_pct)}`, color: cls(s.hk_overseas_avg_pct), info: 'kpi_overseas' },
-      { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: qvixSub, color: 'text-rose-400', info: 'kpi_vol' },
-    ];
-    document.getElementById('kpiCards').innerHTML = kpiDefs.map(c => `
-      <div ${c.clickable ? 'id="sentimentKpiCard"' : ''} class="relative bg-slate-900 border ${c.clickable ? 'border-amber-500/40 hover:border-amber-400 cursor-pointer transition' : 'border-slate-800'} rounded-xl p-3.5">
-        <button type="button" data-info="${c.info}" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
-        <div class="text-xs text-slate-400 pr-5">${esc(c.title)}</div>
-        <div class="text-xl font-bold mt-1 font-mono ${c.color}">${esc(c.val)}</div>
-        <div class="text-[11px] text-slate-400 mt-1 leading-tight">${esc(c.sub)}</div>
-      </div>
-    `).join('');
+    const sentModal = document.getElementById('sentimentModal');
+    let sentChartInst = null;
+    let activeSentRange = '3m';
+    const renderSentChart = () => {
+      const arr = DATA.sentiment_history || [];
+      if (!arr.length || !window.echarts) return;
+      if (!sentChartInst) sentChartInst = echarts.init(document.getElementById('sentimentChart'));
+      const opt = RANGE_OPTS.find(o => o.id === activeSentRange) || RANGE_OPTS[1];
+      const startPct = calcZoomStartPct(arr.length, opt.days);
+      sentChartInst.setOption({
+        animation: false,
+        tooltip: { trigger: 'axis' },
+        grid: { left: 40, right: 16, top: 20, bottom: 48 },
+        xAxis: { type: 'category', data: arr.map(x => x[0]), axisLabel: { color: '#94a3b8', fontSize: 10 } },
+        yAxis: { type: 'value', min: 0, max: 100, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
+        dataZoom: [
+          { type: 'inside', start: startPct, end: 100 },
+          { type: 'slider', bottom: 4, height: 20, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 10 } }
+        ],
+        series: [{
+          name: '情绪合成得分',
+          type: 'line',
+          showSymbol: false,
+          data: arr.map(x => x[1]),
+          lineStyle: { color: '#fbbf24', width: 2 },
+          areaStyle: { color: 'rgba(251,191,36,0.12)' },
+          markLine: { silent: true, symbol: 'none', data: [{ yAxis: 60, lineStyle: { color: '#fb7185', type: 'dashed' } }, { yAxis: 40, lineStyle: { color: '#34d399', type: 'dashed' } }] }
+        }]
+      }, true);
+      renderRangeBtns('sentRangeBtns', activeSentRange, (r) => { activeSentRange = r; renderSentChart(); });
+    };
+
+    const renderKpis = () => {
+      const s = DATA.summary;
+      const qvixText = DATA.qvix.latest ? DATA.qvix.latest.close : '待同步';
+      const hv20Text = s.avg_hv20_pct !== null && s.avg_hv20_pct !== undefined ? `${s.avg_hv20_pct}%` : '--';
+      const qvixSub = DATA.qvix.latest ? `QVIX(${DATA.qvix.latest.date}) · P20 ${s.avg_parkinson20_pct ?? '--'}%` : '20日滚动波动率代理';
+      const kpiDefs = [
+        { title: '增量资金情绪合成', val: s.sentiment_score ?? '--', sub: `${s.sentiment_label} · 点击看趋势 ↗`, color: 'text-amber-400', info: 'kpi_sent', clickable: true },
+        { title: '沪深两市总成交', val: `${s.total_a_turnover_yi}亿`, sub: `沪市 ${s.sh_turnover_yi}亿 · 深市 ${s.sz_turnover_yi}亿`, color: 'text-white', info: 'kpi_turnover' },
+        { title: '宽基平均折溢价', val: s.avg_spread_bps !== null ? `${s.avg_spread_bps} bp` : '--', sub: `宽基成交 ${s.broad_etf_turnover_yi} 亿`, color: cls(s.avg_spread_bps), info: 'kpi_spread' },
+        { title: '场内货基成交', val: `${s.money_etf_turnover_yi}亿`, sub: '蓄水池资金异动', color: 'text-indigo-400', info: 'kpi_money' },
+        { title: '港股中国ETF实时', val: fmtPct(s.hk_overseas_avg_pct), sub: `美股隔夜 ${fmtPct(s.us_overseas_avg_pct)}`, color: cls(s.hk_overseas_avg_pct), info: 'kpi_overseas' },
+        { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: qvixSub, color: 'text-rose-400', info: 'kpi_vol' },
+      ];
+      document.getElementById('kpiCards').innerHTML = kpiDefs.map(c => `
+        <div ${c.clickable ? 'id="sentimentKpiCard"' : ''} class="relative bg-slate-900 border ${c.clickable ? 'border-amber-500/40 hover:border-amber-400 cursor-pointer transition' : 'border-slate-800'} rounded-xl p-3.5">
+          <button type="button" data-info="${c.info}" class="info-btn absolute top-2.5 right-2.5 w-4 h-4 rounded-full border border-slate-600 text-slate-400 hover:border-indigo-400 hover:text-indigo-300 text-[10px] flex items-center justify-center">?</button>
+          <div class="text-xs text-slate-400 pr-5">${esc(c.title)}</div>
+          <div class="text-xl font-bold mt-1 font-mono ${c.color}">${esc(c.val)}</div>
+          <div class="text-[11px] text-slate-400 mt-1 leading-tight">${esc(c.sub)}</div>
+        </div>
+      `).join('');
+      const sentCard = document.getElementById('sentimentKpiCard');
+      if (sentCard) {
+        sentCard.onclick = () => {
+          sentModal.classList.remove('hidden');
+          sentModal.classList.add('flex');
+          setTimeout(() => { renderSentChart(); sentChartInst && sentChartInst.resize(); }, 20);
+        };
+      }
+    };
+    renderKpis();
 
     // 1. ETF 表格 + 分时/K线量价图
     let activeEtfCode = DATA.etf_rows.length ? DATA.etf_rows[0].code : 'sh510300';
     let activeEtfMode = 'minute'; // 'minute' | 'day'
     let activeEtfRange = '1y';
     const etfChartInst = window.echarts ? echarts.init(document.getElementById('etfChart')) : null;
+    const minuteFetchedAt = {};
 
     const renderEtfTable = () => {
       document.getElementById('etfBody').innerHTML = DATA.etf_rows.map(r => `
@@ -1812,7 +1907,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </tr>
       `).join('');
       document.querySelectorAll('#etfBody tr').forEach(tr => {
-        tr.onclick = () => { activeEtfCode = tr.dataset.code; renderEtfTable(); renderEtfChart(); };
+        tr.onclick = () => {
+          activeEtfCode = tr.dataset.code;
+          renderEtfTable();
+          renderEtfChart();
+          if (activeEtfMode === 'minute' && Date.now() - (minuteFetchedAt[activeEtfCode] || 0) > 25000) {
+            refreshActiveEtfMinute().catch(() => {});
+          }
+        };
       });
     };
 
@@ -2033,25 +2135,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     };
     renderVolChart();
 
-    document.getElementById('volBody').innerHTML = DATA.vol_rows.map(v => `
-      <tr>
-        <td class="py-1.5 font-medium">${esc(v.name)}</td>
-        <td class="py-1.5 text-right font-mono text-xs text-slate-300">${v.high} / ${v.low}</td>
-        <td class="py-1.5 text-right font-mono">${v.parkinson_vol_pct}%</td>
-        <td class="py-1.5 text-right font-mono text-amber-300">${v.parkinson20_pct !== null && v.parkinson20_pct !== undefined ? v.parkinson20_pct + '%' : '--'}</td>
-        <td class="py-1.5 text-right font-mono text-rose-300">${v.hv20_pct !== null && v.hv20_pct !== undefined ? v.hv20_pct + '%' : '--'}</td>
-      </tr>
-    `).join('');
+    const renderVolTable = () => {
+      document.getElementById('volBody').innerHTML = DATA.vol_rows.map(v => `
+        <tr>
+          <td class="py-1.5 font-medium">${esc(v.name)}</td>
+          <td class="py-1.5 text-right font-mono text-xs text-slate-300">${v.high} / ${v.low}</td>
+          <td class="py-1.5 text-right font-mono">${v.parkinson_vol_pct}%</td>
+          <td class="py-1.5 text-right font-mono text-amber-300">${v.parkinson20_pct !== null && v.parkinson20_pct !== undefined ? v.parkinson20_pct + '%' : '--'}</td>
+          <td class="py-1.5 text-right font-mono text-rose-300">${v.hv20_pct !== null && v.hv20_pct !== undefined ? v.hv20_pct + '%' : '--'}</td>
+        </tr>
+      `).join('');
+    };
+    renderVolTable();
 
     // 3. 北向日频代理 + 10年趋势
-    document.getElementById('ovBody').innerHTML = DATA.overseas_rows.map(o => `
-      <tr>
-        <td class="py-1.5 font-medium">${esc(o.name)}</td>
-        <td class="py-1.5 text-xs ${o.market === 'HK' ? 'text-sky-400' : 'text-slate-400'}">${esc(o.session)}</td>
-        <td class="py-1.5 text-right font-mono">${o.price}</td>
-        <td class="py-1.5 text-right font-mono ${cls(o.pct_chg)}">${fmtPct(o.pct_chg)}</td>
-      </tr>
-    `).join('');
+    const renderOverseasTable = () => {
+      document.getElementById('ovBody').innerHTML = DATA.overseas_rows.map(o => `
+        <tr>
+          <td class="py-1.5 font-medium">${esc(o.name)}</td>
+          <td class="py-1.5 text-xs ${o.market === 'HK' ? 'text-sky-400' : 'text-slate-400'}">${esc(o.session)}</td>
+          <td class="py-1.5 text-right font-mono">${o.price}</td>
+          <td class="py-1.5 text-right font-mono ${cls(o.pct_chg)}">${fmtPct(o.pct_chg)}</td>
+        </tr>
+      `).join('');
+    };
+    renderOverseasTable();
 
     const hsgt = DATA.hsgt_postmarket;
     if (hsgt.status === 'ok') {
@@ -2143,32 +2251,35 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     renderNorthChart();
 
     // 4. 上市券商代理 + 趋势 + 7只公募基金
-    const bp = DATA.broker_proxy;
-    const pctiles = bp.turnover_pctiles || {};
-    const rzRatioTxt = bp.rz_buy_ratio_pct !== null && bp.rz_buy_ratio_pct !== undefined
-      ? ` · 融资买入占比 <b class="text-amber-300 font-mono">${bp.rz_buy_ratio_pct}%</b>(${esc(bp.rz_buy_ratio_date || '')})`
-      : '';
-    document.getElementById('brokerSummary').innerHTML = `
-      <div>两市实时成交：<b class="text-amber-300 font-mono">${bp.total_a_turnover_yi} 亿</b>（沪 ${bp.sh_turnover_yi}亿 / 深 ${bp.sz_turnover_yi}亿）${rzRatioTxt}</div>
-      <div class="text-slate-400 mt-0.5">
-        券商8标的均值 <b class="${cls(bp.avg_pct_chg)} font-mono">${fmtPct(bp.avg_pct_chg)}</b> · 相对沪深300 <b class="${cls(bp.alpha_vs_hs300_pct)} font-mono">${fmtPct(bp.alpha_vs_hs300_pct)}</b>
-        · 成交额分位：近1年 <b class="text-sky-300">${pctiles.pctile_1y ?? '--'}%</b> / 近3年 <b class="text-sky-300">${pctiles.pctile_3y ?? '--'}%</b> / 近10年 <b class="text-sky-300">${pctiles.pctile_10y ?? '--'}%</b>
-      </div>
-    `;
-    document.getElementById('brokerBody').innerHTML = bp.items.map(b => `
-      <tr>
-        <td class="py-1 font-medium">${esc(b.name)}</td>
-        <td class="py-1 text-right font-mono">${b.price}</td>
-        <td class="py-1 text-right font-mono ${cls(b.pct_chg)}">${fmtPct(b.pct_chg)}</td>
-        <td class="py-1 text-right font-mono">${b.turnover_yi}</td>
-      </tr>
-    `).join('');
+    const renderBrokerSection = () => {
+      const bp = DATA.broker_proxy;
+      const pctiles = bp.turnover_pctiles || {};
+      const rzRatioTxt = bp.rz_buy_ratio_pct !== null && bp.rz_buy_ratio_pct !== undefined
+        ? ` · 融资买入占比 <b class="text-amber-300 font-mono">${bp.rz_buy_ratio_pct}%</b>(${esc(bp.rz_buy_ratio_date || '')})`
+        : '';
+      document.getElementById('brokerSummary').innerHTML = `
+        <div>两市实时成交：<b class="text-amber-300 font-mono">${bp.total_a_turnover_yi} 亿</b>（沪 ${bp.sh_turnover_yi}亿 / 深 ${bp.sz_turnover_yi}亿）${rzRatioTxt}</div>
+        <div class="text-slate-400 mt-0.5">
+          券商8标的均值 <b class="${cls(bp.avg_pct_chg)} font-mono">${fmtPct(bp.avg_pct_chg)}</b> · 相对沪深300 <b class="${cls(bp.alpha_vs_hs300_pct)} font-mono">${fmtPct(bp.alpha_vs_hs300_pct)}</b>
+          · 成交额分位：近1年 <b class="text-sky-300">${pctiles.pctile_1y ?? '--'}%</b> / 近3年 <b class="text-sky-300">${pctiles.pctile_3y ?? '--'}%</b> / 近10年 <b class="text-sky-300">${pctiles.pctile_10y ?? '--'}%</b>
+        </div>
+      `;
+      document.getElementById('brokerBody').innerHTML = bp.items.map(b => `
+        <tr>
+          <td class="py-1 font-medium">${esc(b.name)}</td>
+          <td class="py-1 text-right font-mono">${b.price}</td>
+          <td class="py-1 text-right font-mono ${cls(b.pct_chg)}">${fmtPct(b.pct_chg)}</td>
+          <td class="py-1 text-right font-mono">${b.turnover_yi}</td>
+        </tr>
+      `).join('');
+    };
+    renderBrokerSection();
 
     let activeBrokerRange = '3y';
     const brokerChartInst = window.echarts ? echarts.init(document.getElementById('brokerChart')) : null;
     const renderBrokerChart = () => {
       if (!brokerChartInst) return;
-      const arr = bp.history || [];
+      const arr = (DATA.broker_proxy && DATA.broker_proxy.history) || [];
       if (!arr.length) return;
       const opt = RANGE_OPTS.find(o => o.id === activeBrokerRange) || RANGE_OPTS[3];
       const startPct = calcZoomStartPct(arr.length, opt.days);
@@ -2195,22 +2306,25 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     };
     renderBrokerChart();
 
-    document.getElementById('fundCount').textContent = DATA.fund_rows.length;
-    document.getElementById('fundBox').innerHTML = DATA.fund_rows.map(f => `
-      <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
-        <div class="flex justify-between items-center gap-2">
-          <div>
-            <span class="font-medium text-sm">${esc(f.name)} (${esc(f.fund_code)})</span>
-            ${f.style ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-indigo-300">${esc(f.style)}</span>` : ''}
-            <div class="text-[11px] text-slate-500 mt-0.5">${esc(f.holdings_source)} · 前十重仓覆盖 ${f.coverage_pct}%</div>
+    const renderFunds = () => {
+      document.getElementById('fundCount').textContent = DATA.fund_rows.length;
+      document.getElementById('fundBox').innerHTML = DATA.fund_rows.map(f => `
+        <div class="p-3 rounded-lg bg-slate-950 border border-slate-800">
+          <div class="flex justify-between items-center gap-2">
+            <div>
+              <span class="font-medium text-sm">${esc(f.name)} (${esc(f.fund_code)})</span>
+              ${f.style ? `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-indigo-300">${esc(f.style)}</span>` : ''}
+              <div class="text-[11px] text-slate-500 mt-0.5">${esc(f.holdings_source)} · 前十重仓覆盖 ${f.coverage_pct}%</div>
+            </div>
+            <span class="text-lg font-bold font-mono ${cls(f.est_pct_chg)} shrink-0">${fmtPct(f.est_pct_chg)}</span>
           </div>
-          <span class="text-lg font-bold font-mono ${cls(f.est_pct_chg)} shrink-0">${fmtPct(f.est_pct_chg)}</span>
+          <div class="text-[11px] text-slate-400 mt-1.5 flex flex-wrap gap-x-2 gap-y-1">
+            ${f.holdings.map(h => `<span>${esc(h.name)}(${h.weight_pct}%) <b class="${cls(h.pct_chg)}">${fmtPct(h.pct_chg)}</b></span>`).join(' · ')}
+          </div>
         </div>
-        <div class="text-[11px] text-slate-400 mt-1.5 flex flex-wrap gap-x-2 gap-y-1">
-          ${f.holdings.map(h => `<span>${esc(h.name)}(${h.weight_pct}%) <b class="${cls(h.pct_chg)}">${fmtPct(h.pct_chg)}</b></span>`).join(' · ')}
-        </div>
-      </div>
-    `).join('');
+      `).join('');
+    };
+    renderFunds();
 
     // 5. 宏观低频与盘后口径（每卡带 ? 解释）
     const b = DATA.monthly_baselines;
@@ -2279,52 +2393,504 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     `;
 
-    // 增量资金情绪趋势弹窗
-    const sentModal = document.getElementById('sentimentModal');
-    let sentChartInst = null;
-    let activeSentRange = '3m';
-    const renderSentChart = () => {
-      const arr = DATA.sentiment_history || [];
-      if (!arr.length || !window.echarts) return;
-      if (!sentChartInst) sentChartInst = echarts.init(document.getElementById('sentimentChart'));
-      const opt = RANGE_OPTS.find(o => o.id === activeSentRange) || RANGE_OPTS[1];
-      const startPct = calcZoomStartPct(arr.length, opt.days);
-      sentChartInst.setOption({
-        animation: false,
-        tooltip: { trigger: 'axis' },
-        grid: { left: 40, right: 16, top: 20, bottom: 48 },
-        xAxis: { type: 'category', data: arr.map(x => x[0]), axisLabel: { color: '#94a3b8', fontSize: 10 } },
-        yAxis: { type: 'value', min: 0, max: 100, axisLabel: { color: '#94a3b8', fontSize: 10 }, splitLine: { lineStyle: { color: '#1e293b' } } },
-        dataZoom: [
-          { type: 'inside', start: startPct, end: 100 },
-          { type: 'slider', bottom: 4, height: 20, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 10 } }
-        ],
-        series: [{
-          name: '情绪合成得分',
-          type: 'line',
-          showSymbol: false,
-          data: arr.map(x => x[1]),
-          lineStyle: { color: '#fbbf24', width: 2 },
-          areaStyle: { color: 'rgba(251,191,36,0.12)' },
-          markLine: { silent: true, symbol: 'none', data: [{ yAxis: 60, lineStyle: { color: '#fb7185', type: 'dashed' } }, { yAxis: 40, lineStyle: { color: '#34d399', type: 'dashed' } }] }
-        }]
-      }, true);
-      renderRangeBtns('sentRangeBtns', activeSentRange, (r) => { activeSentRange = r; renderSentChart(); });
-    };
-    const sentCard = document.getElementById('sentimentKpiCard');
-    if (sentCard) {
-      sentCard.onclick = () => {
-        sentModal.classList.remove('hidden');
-        sentModal.classList.add('flex');
-        setTimeout(() => { renderSentChart(); sentChartInst && sentChartInst.resize(); }, 20);
-      };
-    }
+    // 增量资金情绪趋势弹窗事件绑定
     document.getElementById('sentModalClose').onclick = () => { sentModal.classList.add('hidden'); sentModal.classList.remove('flex'); };
     sentModal.onclick = (e) => { if (e.target === sentModal) document.getElementById('sentModalClose').click(); };
 
     window.addEventListener('resize', () => {
       [etfChartInst, volChartInst, northChartInst, brokerChartInst, sentChartInst].forEach(c => c && c.resize());
     });
+
+    // =========================================================================
+    // 前端盘中实时自动刷新引擎（直连腾讯行情 qt.gtimg.cn + 分时 web.ifzq.gtimg.cn）
+    // =========================================================================
+    const safeFloat = (val, def = null) => {
+      if (val === null || val === undefined || val === '') return def;
+      const n = Number(val);
+      return Number.isFinite(n) ? n : def;
+    };
+
+    const parseQuoteDate = (qtStr) => {
+      const s = String(qtStr || '').trim();
+      let m = s.match(/^(\\d{4})(\\d{2})(\\d{2})/);
+      if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+      m = s.match(/^(\\d{4})[-/](\\d{2})[-/](\\d{2})/);
+      if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+      return '';
+    };
+
+    const decodeGBK = (buf) => {
+      try {
+        return new TextDecoder('gbk').decode(buf);
+      } catch (_) {
+        return new TextDecoder('utf-8').decode(buf);
+      }
+    };
+
+    const calcLatestRolling20 = (bars) => {
+      const w = 20;
+      const n = bars.length;
+      if (n < w + 1) return [null, null];
+      const ln2_4 = 4 * Math.log(2);
+      const start = n - w;
+      const rets = [];
+      let pSum = 0;
+      for (let i = start; i < n; i++) {
+        const prevC = bars[i - 1][2];
+        const c = bars[i][2];
+        const h = bars[i][3];
+        const l = bars[i][4];
+        rets.push((prevC > 0 && c > 0) ? Math.log(c / prevC) : 0);
+        if (h >= l && l > 0) {
+          const lr = Math.log(h / l);
+          pSum += (lr * lr) / ln2_4;
+        }
+      }
+      const meanR = rets.reduce((a, b) => a + b, 0) / w;
+      const varR = rets.reduce((a, r) => a + (r - meanR) * (r - meanR), 0) / (w - 1);
+      const hv20 = +(Math.sqrt(varR * 252) * 100).toFixed(2);
+      const park20 = +(Math.sqrt((pSum / w) * 252) * 100).toFixed(2);
+      return [hv20, park20];
+    };
+
+    const upsertDailySeries = (arr, dateStr, item) => {
+      if (!dateStr || !Array.isArray(arr)) return;
+      if (arr.length && arr[arr.length - 1][0] === dateStr) {
+        arr[arr.length - 1] = item;
+      } else if (!arr.length || dateStr > arr[arr.length - 1][0]) {
+        arr.push(item);
+      }
+    };
+
+    const fetchTencentQuotesJS = async (codes) => {
+      const clean = Array.from(new Set(codes.filter(Boolean)));
+      const out = {};
+      const chunks = [];
+      for (let i = 0; i < clean.length; i += 40) chunks.push(clean.slice(i, i + 40));
+      const texts = await Promise.all(chunks.map(async (chunk) => {
+        const resp = await fetch(`https://qt.gtimg.cn/q=${chunk.join(',')}&_=${Date.now()}`, { cache: 'no-store' });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        return decodeGBK(await resp.arrayBuffer());
+      }));
+      for (const text of texts) {
+        for (const line of text.trim().split(/\\r?\\n/)) {
+          const eqIdx = line.indexOf('=');
+          if (eqIdx < 0 || !line.includes('~')) continue;
+          const code = line.slice(0, eqIdx).replace(/^v_/, '').trim();
+          const raw = line.slice(eqIdx + 1).trim().replace(/^"+|";?$/g, '').replace(/"+$/, '');
+          const f = raw.split('~');
+          if (f.length < 38) continue;
+          const price = safeFloat(f[3], 0) ?? 0;
+          const prevClose = safeFloat(f[4], 0) ?? 0;
+          const open = safeFloat(f[5], price) ?? price;
+          const volLots = safeFloat(f[6], 0) ?? 0;
+          let pct = safeFloat(f[32], null);
+          if (pct === null) {
+            pct = (price > 0 && prevClose > 0) ? ((price - prevClose) / prevClose) * 100 : 0;
+          }
+          const high = safeFloat(f[33], price) ?? price;
+          const low = safeFloat(f[34], price) ?? price;
+          const turnoverRaw = safeFloat(f[37], 0) ?? 0;
+          const isOverseas = code.startsWith('hk') || code.startsWith('us');
+          const turnoverYi = isOverseas ? +(turnoverRaw / 1e8).toFixed(2) : +(turnoverRaw / 10000).toFixed(2);
+          const iopvRaw = f.length > 78 && f[78] ? safeFloat(f[78], null) : null;
+          const iopvPremRaw = f.length > 77 && f[77] ? safeFloat(f[77], null) : null;
+          const outerVol = safeFloat(f[7], 0) ?? 0;
+          const innerVol = safeFloat(f[8], 0) ?? 0;
+          const totIo = outerVol + innerVol;
+          const activeBuyRatioPct = totIo > 0 ? +(((outerVol - innerVol) / totIo) * 100).toFixed(1) : null;
+          out[code] = {
+            price: +price.toFixed(4),
+            prev_close: +prevClose.toFixed(4),
+            open: +open.toFixed(4),
+            vol_wan_lots: +(volLots / 10000).toFixed(2),
+            pct_chg: +pct.toFixed(2),
+            high: +high.toFixed(4),
+            low: +low.toFixed(4),
+            turnover_yi: turnoverYi,
+            active_buy_ratio_pct: activeBuyRatioPct,
+            iopv: (iopvRaw !== null && iopvRaw > 0) ? +iopvRaw.toFixed(4) : null,
+            iopv_premium_pct: iopvPremRaw !== null ? +iopvPremRaw.toFixed(2) : null,
+            quote_time: f[30] || '',
+          };
+        }
+      }
+      return out;
+    };
+
+    const fetchTencentMinuteJS = async (code) => {
+      const resp = await fetch(`https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${encodeURIComponent(code)}&_=${Date.now()}`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const payload = await resp.json();
+      const node = ((payload.data || {})[code] || {}).data || {};
+      const rawDate = String(node.date || '');
+      const fmtDate = rawDate.length === 8 ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}` : rawDate;
+      const bars = [];
+      let prevAmt = 0;
+      for (const row of (node.data || [])) {
+        const parts = String(row).trim().split(/\\s+/);
+        if (parts.length < 4) continue;
+        const hhmm = parts[0].length >= 4 ? `${parts[0].slice(0, 2)}:${parts[0].slice(2, 4)}` : parts[0];
+        const price = safeFloat(parts[1], null);
+        const cumVol = safeFloat(parts[2], 0) ?? 0;
+        const cumAmt = safeFloat(parts[3], 0) ?? 0;
+        if (price === null || price <= 0) continue;
+        const avgP = cumVol > 0 ? +(cumAmt / (cumVol * 100)).toFixed(4) : +price.toFixed(4);
+        const deltaWan = +(Math.max(0, cumAmt - prevAmt) / 10000).toFixed(2);
+        prevAmt = cumAmt;
+        bars.push([hhmm, +price.toFixed(4), avgP, deltaWan]);
+      }
+      return { date: fmtDate, bars };
+    };
+
+    const refreshActiveEtfMinute = async () => {
+      if (!activeEtfCode) return;
+      const minData = await fetchTencentMinuteJS(activeEtfCode);
+      if (minData.bars && minData.bars.length && DATA.etf_charts && DATA.etf_charts[activeEtfCode]) {
+        DATA.etf_charts[activeEtfCode].minute = minData;
+        minuteFetchedAt[activeEtfCode] = Date.now();
+        if (activeEtfMode === 'minute') renderEtfChart();
+      }
+    };
+
+    const applyLiveQuotes = (quotes) => {
+      const cfg = DATA.live_config;
+      if (!cfg) return;
+
+      const etfRows = [];
+      const volRows = [];
+      let broadTurnover = 0;
+      let moneyTurnover = 0;
+      const spreads = [];
+      const ln2_4 = 4 * Math.log(2);
+      const hv20Vals = [];
+      const p20Vals = [];
+      let latestADate = '';
+
+      for (const e of (cfg.core_etfs || [])) {
+        const q = quotes[e.code];
+        if (!q || q.price <= 0) continue;
+        const qtDate = parseQuoteDate(q.quote_time);
+        if (qtDate && qtDate > latestADate) latestADate = qtDate;
+
+        const chartPack = (DATA.etf_charts || {})[e.code];
+        if (chartPack) {
+          if (q.prev_close > 0) chartPack.prev_close = q.prev_close;
+          if (qtDate && q.open > 0 && q.high >= q.low && q.low > 0) {
+            upsertDailySeries(chartPack.daily, qtDate, [qtDate, q.open, q.price, q.high, q.low, q.vol_wan_lots]);
+          }
+        }
+
+        const idxQ = e.index_code ? quotes[e.index_code] : null;
+        let spreadBps = null;
+        let spreadMethod = '';
+        let hint = '中性';
+        if (e.category === '宽基') {
+          if (q.iopv && q.price > 0) {
+            spreadBps = +(((q.price - q.iopv) / q.iopv) * 10000).toFixed(1);
+            spreadMethod = 'IOPV折溢价';
+          } else if (q.iopv_premium_pct !== null) {
+            spreadBps = +(q.iopv_premium_pct * 100).toFixed(1);
+            spreadMethod = 'IOPV折溢价';
+          } else if (idxQ) {
+            spreadBps = +((q.pct_chg - idxQ.pct_chg) * 100).toFixed(1);
+            spreadMethod = '指数差代理';
+          }
+          if (spreadBps !== null) {
+            spreads.push(spreadBps);
+            if (spreadBps >= 15) hint = '偏溢价(疑似申购)';
+            else if (spreadBps <= -15) hint = '偏折价(疑似赎回)';
+          }
+          broadTurnover += q.turnover_yi;
+          if (q.high > 0 && q.low > 0 && q.high >= q.low && q.prev_close > 0) {
+            const amp = +(((q.high - q.low) / q.prev_close) * 100).toFixed(2);
+            const park = +((Math.log(q.high / q.low) / Math.sqrt(ln2_4)) * Math.sqrt(252) * 100).toFixed(2);
+            const [hv20, park20] = chartPack ? calcLatestRolling20(chartPack.daily || []) : [null, null];
+            if (hv20 !== null) hv20Vals.push(hv20);
+            if (park20 !== null) p20Vals.push(park20);
+            if (qtDate && hv20 !== null && park20 !== null && DATA.vol_history && DATA.vol_history.by_code) {
+              DATA.vol_history.by_code[e.code] = DATA.vol_history.by_code[e.code] || [];
+              upsertDailySeries(DATA.vol_history.by_code[e.code], qtDate, [qtDate, hv20, park20]);
+            }
+            volRows.push({
+              code: e.code,
+              name: e.name,
+              high: q.high,
+              low: q.low,
+              amplitude_pct: amp,
+              parkinson_vol_pct: park,
+              hv20_pct: hv20,
+              parkinson20_pct: park20,
+            });
+          }
+        } else {
+          moneyTurnover += q.turnover_yi;
+          hint = '场内闲置资金蓄水池';
+        }
+
+        etfRows.push({
+          code: e.code,
+          name: e.name,
+          category: e.category,
+          price: q.price,
+          iopv: q.iopv,
+          pct_chg: q.pct_chg,
+          spread_bps: spreadBps,
+          spread_method: spreadMethod,
+          active_buy_ratio_pct: q.active_buy_ratio_pct,
+          turnover_yi: q.turnover_yi,
+          flow_hint: hint,
+          url: e.url,
+        });
+      }
+
+      if (etfRows.length) DATA.etf_rows = etfRows;
+      if (volRows.length) DATA.vol_rows = volRows;
+
+      const avgHv20 = hv20Vals.length ? +(hv20Vals.reduce((a, b) => a + b, 0) / hv20Vals.length).toFixed(2) : DATA.summary.avg_hv20_pct;
+      const avgPark20 = p20Vals.length ? +(p20Vals.reduce((a, b) => a + b, 0) / p20Vals.length).toFixed(2) : DATA.summary.avg_parkinson20_pct;
+      if (latestADate && avgHv20 !== null && avgPark20 !== null && DATA.vol_history && Array.isArray(DATA.vol_history.avg)) {
+        upsertDailySeries(DATA.vol_history.avg, latestADate, [latestADate, avgHv20, avgPark20]);
+      }
+
+      const overseasRows = [];
+      const ovPcts = [];
+      const hkPcts = [];
+      const usPcts = [];
+      for (const o of (cfg.overseas_etfs || [])) {
+        const q = quotes[o.code];
+        if (!q || q.price <= 0) continue;
+        ovPcts.push(q.pct_chg);
+        if (o.market === 'HK') {
+          hkPcts.push(q.pct_chg);
+          const hkDate = parseQuoteDate(q.quote_time);
+          if (hkDate && DATA.overseas_history && Array.isArray(DATA.overseas_history[o.code])) {
+            upsertDailySeries(DATA.overseas_history[o.code], hkDate, [hkDate, q.price]);
+          }
+        } else {
+          usPcts.push(q.pct_chg);
+        }
+        overseasRows.push({
+          code: o.code,
+          name: o.name,
+          market: o.market,
+          session: o.market === 'HK' ? '港股实时' : '美股隔夜',
+          price: q.price,
+          pct_chg: q.pct_chg,
+          quote_time: q.quote_time,
+        });
+      }
+      if (overseasRows.length) DATA.overseas_rows = overseasRows;
+
+      const shQ = quotes['sh000001'];
+      const szQ = quotes['sz399001'];
+      const shAmt = shQ ? +shQ.turnover_yi.toFixed(2) : DATA.summary.sh_turnover_yi;
+      const szAmt = szQ ? +szQ.turnover_yi.toFixed(2) : DATA.summary.sz_turnover_yi;
+      const totalATurnoverYi = +(shAmt + szAmt).toFixed(2);
+      const mktDate = parseQuoteDate(shQ?.quote_time) || latestADate;
+
+      const brokerRows = [];
+      for (const b of (cfg.broker_proxies || []).slice(2)) {
+        const q = quotes[b.code];
+        if (q && q.price > 0) {
+          brokerRows.push({ code: b.code, name: b.name, price: q.price, pct_chg: q.pct_chg, turnover_yi: q.turnover_yi });
+        }
+      }
+      const brokerAvgPct = brokerRows.length ? +(brokerRows.reduce((a, x) => a + x.pct_chg, 0) / brokerRows.length).toFixed(2) : DATA.broker_proxy.avg_pct_chg;
+      const hs300Pct = quotes['sh000300']?.pct_chg;
+      const brokerAlpha = (brokerAvgPct !== null && hs300Pct !== undefined) ? +(brokerAvgPct - hs300Pct).toFixed(2) : DATA.broker_proxy.alpha_vs_hs300_pct;
+
+      DATA.broker_proxy.sh_turnover_yi = shAmt;
+      DATA.broker_proxy.sz_turnover_yi = szAmt;
+      DATA.broker_proxy.total_a_turnover_yi = totalATurnoverYi;
+      DATA.broker_proxy.avg_pct_chg = brokerAvgPct;
+      DATA.broker_proxy.alpha_vs_hs300_pct = brokerAlpha;
+      if (brokerRows.length) DATA.broker_proxy.items = brokerRows;
+      if (mktDate && totalATurnoverYi > 0 && Array.isArray(DATA.broker_proxy.history)) {
+        const brkPrice = quotes['sh512880']?.price ?? null;
+        upsertDailySeries(DATA.broker_proxy.history, mktDate, [mktDate, totalATurnoverYi, brkPrice]);
+        const amts = DATA.broker_proxy.history.map(x => x[1]).filter(v => v > 0);
+        const pctRank = (arr, val) => arr.length ? +((arr.filter(x => x <= val).length / arr.length) * 100).toFixed(1) : null;
+        DATA.broker_proxy.turnover_pctiles = {
+          pctile_1y: pctRank(amts.slice(-250), totalATurnoverYi),
+          pctile_3y: pctRank(amts.slice(-750), totalATurnoverYi),
+          pctile_10y: pctRank(amts, totalATurnoverYi),
+        };
+      }
+
+      const fundRows = [];
+      for (const f of (cfg.funds || [])) {
+        let wSum = 0;
+        let knownW = 0;
+        const detail = [];
+        for (const h of (f.holdings || [])) {
+          const q = quotes[h.code];
+          if (!q) continue;
+          wSum += q.pct_chg * h.weight;
+          knownW += h.weight;
+          detail.push({ name: h.name, weight_pct: +(h.weight * 100).toFixed(1), pct_chg: q.pct_chg });
+        }
+        const eqRatio = safeFloat(f.equity_ratio, 0.9) ?? 0.9;
+        const estPct = knownW >= 0.05 ? +((wSum / knownW) * eqRatio).toFixed(2) : null;
+        fundRows.push({
+          fund_code: f.fund_code,
+          name: f.name,
+          style: f.style || '',
+          est_pct_chg: estPct,
+          coverage_pct: +(knownW * 100).toFixed(1),
+          holdings_source: f.holdings_source,
+          holdings: detail,
+        });
+      }
+      if (fundRows.length) DATA.fund_rows = fundRows;
+
+      const avgSpread = spreads.length ? +(spreads.reduce((a, b) => a + b, 0) / spreads.length).toFixed(1) : null;
+      const ovAvg = ovPcts.length ? +(ovPcts.reduce((a, b) => a + b, 0) / ovPcts.length).toFixed(2) : null;
+      const hkAvg = hkPcts.length ? +(hkPcts.reduce((a, b) => a + b, 0) / hkPcts.length).toFixed(2) : null;
+      const usAvg = usPcts.length ? +(usPcts.reduce((a, b) => a + b, 0) / usPcts.length).toFixed(2) : null;
+
+      const scoreParts = [];
+      if (avgSpread !== null) scoreParts.push([0.50, Math.max(0, Math.min(100, 50 + avgSpread * 1.5))]);
+      if (hkAvg !== null) scoreParts.push([0.30, Math.max(0, Math.min(100, 50 + hkAvg * 15))]);
+      if (totalATurnoverYi > 0) scoreParts.push([0.20, Math.max(0, Math.min(100, 50 + ((totalATurnoverYi - 15000) / 10000) * 50))]);
+      let sentimentScore = DATA.summary.sentiment_score;
+      let sentimentLabel = DATA.summary.sentiment_label;
+      if (scoreParts.length) {
+        const totW = scoreParts.reduce((a, [w]) => a + w, 0);
+        sentimentScore = +(scoreParts.reduce((a, [w, v]) => a + w * v, 0) / totW).toFixed(1);
+        sentimentLabel = sentimentScore >= 60 ? '偏暖/增量特征' : (sentimentScore <= 40 ? '偏冷/存量流出' : '中性震荡');
+      }
+
+      if (mktDate && sentimentScore !== null && Array.isArray(DATA.sentiment_history)) {
+        upsertDailySeries(DATA.sentiment_history, mktDate, [mktDate, sentimentScore, avgSpread, hkAvg, totalATurnoverYi]);
+      }
+
+      const avgParkinson = volRows.length ? +(volRows.reduce((a, v) => a + v.parkinson_vol_pct, 0) / volRows.length).toFixed(2) : DATA.summary.avg_parkinson_vol_pct;
+      Object.assign(DATA.summary, {
+        sentiment_score: sentimentScore,
+        sentiment_label: sentimentLabel,
+        total_a_turnover_yi: totalATurnoverYi,
+        sh_turnover_yi: shAmt,
+        sz_turnover_yi: szAmt,
+        broad_etf_turnover_yi: +broadTurnover.toFixed(2),
+        money_etf_turnover_yi: +moneyTurnover.toFixed(2),
+        avg_spread_bps: avgSpread,
+        overseas_avg_pct: ovAvg,
+        hk_overseas_avg_pct: hkAvg,
+        us_overseas_avg_pct: usAvg,
+        avg_parkinson_vol_pct: avgParkinson,
+        avg_hv20_pct: avgHv20,
+        avg_parkinson20_pct: avgPark20,
+      });
+
+      renderKpis();
+      renderEtfTable();
+      renderVolTable();
+      renderOverseasTable();
+      renderBrokerSection();
+      renderFunds();
+      if (activeEtfMode === 'day') renderEtfChart();
+      renderVolChart();
+      if (activeNorthMode === 'ov') renderNorthChart();
+      renderBrokerChart();
+      if (!sentModal.classList.contains('hidden')) renderSentChart();
+    };
+
+    const collectAllLiveCodes = () => {
+      const cfg = DATA.live_config;
+      if (!cfg) return [];
+      const codes = [];
+      for (const e of (cfg.core_etfs || [])) {
+        codes.push(e.code);
+        if (e.index_code) codes.push(e.index_code);
+      }
+      for (const o of (cfg.overseas_etfs || [])) codes.push(o.code);
+      for (const b of (cfg.broker_proxies || [])) codes.push(b.code);
+      for (const f of (cfg.funds || [])) {
+        for (const h of (f.holdings || [])) codes.push(h.code);
+      }
+      return codes;
+    };
+
+    let isRefreshing = false;
+    let lastRefreshMs = 0;
+    let refreshTimerId = null;
+    const intervalSelectEl = document.getElementById('refreshIntervalSelect');
+    const btnRefreshNowEl = document.getElementById('btnRefreshNow');
+
+    const formatNowCST = () => {
+      const d = new Date(Date.now() + (new Date().getTimezoneOffset() + 480) * 60000);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} CST`;
+    };
+
+    const refreshLiveData = async () => {
+      if (isRefreshing || !DATA.live_config) return;
+      isRefreshing = true;
+      liveDotEl.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
+      btnRefreshNowEl.disabled = true;
+      btnRefreshNowEl.textContent = '刷新中...';
+      try {
+        const codes = collectAllLiveCodes();
+        const [quotes, minData] = await Promise.all([
+          fetchTencentQuotesJS(codes),
+          activeEtfCode ? fetchTencentMinuteJS(activeEtfCode).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (minData && minData.bars && minData.bars.length && DATA.etf_charts && DATA.etf_charts[activeEtfCode]) {
+          DATA.etf_charts[activeEtfCode].minute = minData;
+          minuteFetchedAt[activeEtfCode] = Date.now();
+        }
+        applyLiveQuotes(quotes);
+        if (activeEtfMode === 'minute') renderEtfChart();
+        lastRefreshMs = Date.now();
+        liveUpdatedEl.textContent = formatNowCST();
+        liveUpdatedEl.className = 'text-emerald-400 font-mono';
+        liveDotEl.className = 'w-2 h-2 rounded-full bg-emerald-400';
+      } catch (err) {
+        liveUpdatedEl.textContent = `${DATA.updated_at} (实时连接失败，已保留底包)`;
+        liveUpdatedEl.className = 'text-rose-400 font-mono';
+        liveDotEl.className = 'w-2 h-2 rounded-full bg-rose-400';
+      } finally {
+        isRefreshing = false;
+        btnRefreshNowEl.disabled = false;
+        btnRefreshNowEl.textContent = '立即刷新';
+      }
+    };
+
+    const resetRefreshTimer = () => {
+      if (refreshTimerId) {
+        clearInterval(refreshTimerId);
+        refreshTimerId = null;
+      }
+      const ms = Number(intervalSelectEl.value || 0);
+      try { localStorage.setItem('ashare_refresh_ms', String(ms)); } catch (_) {}
+      if (ms > 0) {
+        refreshTimerId = setInterval(() => {
+          if (!document.hidden) refreshLiveData();
+        }, ms);
+      } else {
+        liveDotEl.className = 'w-2 h-2 rounded-full bg-slate-500';
+      }
+    };
+
+    try {
+      const savedMs = localStorage.getItem('ashare_refresh_ms');
+      if (savedMs !== null && Array.from(intervalSelectEl.options).some(o => o.value === savedMs)) {
+        intervalSelectEl.value = savedMs;
+      }
+    } catch (_) {}
+
+    intervalSelectEl.onchange = resetRefreshTimer;
+    btnRefreshNowEl.onclick = () => refreshLiveData();
+    document.addEventListener('visibilitychange', () => {
+      const ms = Number(intervalSelectEl.value || 0);
+      if (!document.hidden && ms > 0 && Date.now() - lastRefreshMs >= Math.min(ms, 30000)) {
+        refreshLiveData();
+      }
+    });
+
+    resetRefreshTimer();
+    refreshLiveData();
   </script>
 </body>
 </html>
