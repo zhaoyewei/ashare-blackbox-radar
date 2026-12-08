@@ -2,7 +2,7 @@
 
 覆盖模块:
 1. ETF 盘中真实 IOPV 折溢价（指数差兜底）+ 盘后精确份额变动与机构脉冲 (AKShare fund_etf_scale_sse/szse)
-2. 中国版 VIX (AKShare index_option_50etf_qvix) + 6只宽基ETF日内Parkinson年化波动率
+2. 中国版 VIX (上交所 50ETF 期权平值隐含波动率 ATM IV) + 6只宽基ETF日内Parkinson年化波动率
 3. 增量资金情绪合成（折溢价 + 港股实时中国ETF + 两市成交活跃度）+ 沪深两融 + 央行M1/M2月度数据 + 央行非银存款基线
 4. 北向资金代理（海外中国ETF港股实时/美股隔夜分列 + 港交所盘后沪深股通成交总额）
 5. 公募基金盘中实时估值引擎（AKShare fund_portfolio_hold_em 自动同步最新季报前十大重仓 + 腾讯实时行情）
@@ -281,75 +281,58 @@ def _fetch_sse_50etf_atm_iv(date_str_yyyymmdd: str, timeout: int = 8) -> tuple[s
         return None
 
 
+QVIX_CACHE_PATH = Path(__file__).resolve().parent / "qvix_sse_history.json"
+
+
 def fetch_qvix_akshare(years: int = 10) -> dict[str, Any]:
-    """拉取 50ETF QVIX 历史（1.optbbs.com），若上游停更则用上交所官方期权ATM IV自动续接."""
+    """固定单一数据源拉取 50ETF 期权波动率(上交所官方 50ETF 平值期权隐含波动率 ATM IV)."""
     now_cst = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
     cutoff = (now_cst - dt.timedelta(days=365 * years)).strftime("%Y-%m-%d")
     hist_map: dict[str, float] = {}
-    optbbs_last_date = ""
 
-    try:
-        req = urllib.request.Request("http://1.optbbs.com/d/csv/d/k.csv", headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read().decode("gbk", errors="ignore")
-        reader = csv.reader(io.StringIO(raw))
-        next(reader, None)
-        for row in reader:
-            if len(row) < 5 or not row[0]:
-                continue
-            parts = re.split(r"[-/]", row[0].strip())
-            if len(parts) != 3:
-                continue
-            d_str = f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
-            close_val = _safe_float(row[4])
-            if close_val is not None and close_val > 0 and d_str >= cutoff:
-                hist_map[d_str] = round(close_val, 2)
-        if hist_map:
-            optbbs_last_date = max(hist_map)
-    except Exception:
-        pass
+    if QVIX_CACHE_PATH.exists():
+        try:
+            cached = json.loads(QVIX_CACHE_PATH.read_text(encoding="utf-8"))
+            for item in (cached.get("history") or []):
+                if isinstance(item, list) and len(item) >= 2:
+                    d_str = str(item[0])
+                    val = _safe_float(item[1])
+                    if val is not None and val > 0 and d_str >= cutoff:
+                        hist_map[d_str] = round(val, 2)
+        except Exception:
+            pass
 
-    backfilled_from = ""
+    last_cached_date = max(hist_map) if hist_map else ""
     try:
         today_d = now_cst.date()
-        if optbbs_last_date:
-            start_d = dt.date.fromisoformat(optbbs_last_date) + dt.timedelta(days=1)
+        if last_cached_date:
+            start_d = dt.date.fromisoformat(last_cached_date) + dt.timedelta(days=1)
         else:
-            start_d = today_d - dt.timedelta(days=30)
+            start_d = today_d - dt.timedelta(days=60)
         cand_dates: list[str] = []
-        cur_d = max(start_d, today_d - dt.timedelta(days=60))
+        cur_d = start_d
         while cur_d <= today_d:
             if cur_d.weekday() < 5:
                 cand_dates.append(cur_d.strftime("%Y%m%d"))
             cur_d += dt.timedelta(days=1)
         if cand_dates:
-            with ThreadPoolExecutor(max_workers=6) as pool:
+            with ThreadPoolExecutor(max_workers=8) as pool:
                 for res in pool.map(_fetch_sse_50etf_atm_iv, cand_dates):
                     if res:
                         d_iso, iv_val = res
-                        if d_iso not in hist_map:
+                        if d_iso >= cutoff:
                             hist_map[d_iso] = iv_val
-                            if not backfilled_from or d_iso < backfilled_from:
-                                backfilled_from = d_iso
     except Exception:
         pass
 
     if not hist_map:
-        return {"status": "degraded", "message": "QVIX 与上交所期权IV均未同步到数据", "latest": None, "history": []}
+        return {"status": "degraded", "message": "上交所50ETF期权ATM IV未同步到数据", "latest": None, "history": []}
 
     history = [[d, hist_map[d]] for d in sorted(hist_map)]
     latest_d, latest_v = history[-1]
-    source_desc = "1.optbbs.com"
-    if backfilled_from:
-        if optbbs_last_date:
-            source_desc = f"1.optbbs.com(至{optbbs_last_date}) + 上交所50ETF期权ATM IV续接({backfilled_from}起)"
-        else:
-            source_desc = f"上交所50ETF期权ATM IV({backfilled_from}起)"
     return {
         "status": "ok",
-        "source": source_desc,
-        "optbbs_last_date": optbbs_last_date,
-        "backfilled_from": backfilled_from,
+        "source": "上交所50ETF期权平值隐含波动率(ATM IV)",
         "latest": {"date": latest_d, "close": latest_v},
         "history": history,
     }
@@ -2310,7 +2293,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <!-- 解释弹窗 Modal -->
-  <div id="infoModal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-50 p-4">
+  <div id="infoModal" class="fixed inset-0 bg-black/70 hidden items-center justify-center z-[60] p-4">
     <div class="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-5 shadow-2xl">
       <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 mb-3">
         <h3 id="infoModalTitle" class="text-base font-semibold text-white"></h3>
@@ -2325,7 +2308,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="bg-slate-900 border border-slate-700 rounded-xl max-w-4xl w-full p-5 shadow-2xl">
       <div class="flex flex-wrap items-start justify-between gap-2 border-b border-slate-800 pb-3 mb-3">
         <div>
-          <h3 id="trendModalTitle" class="text-base font-semibold text-white"></h3>
+          <div class="flex items-center gap-2">
+            <h3 id="trendModalTitle" class="text-base font-semibold text-white"></h3>
+            <button type="button" id="trendModalInfoBtn" data-info="" class="info-btn w-5 h-5 rounded-full border border-slate-600 text-slate-300 hover:border-indigo-400 hover:text-indigo-300 text-xs flex items-center justify-center shrink-0" title="指标说明">?</button>
+          </div>
           <p id="trendModalSub" class="text-xs text-slate-400 mt-0.5"></p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -2368,7 +2354,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       },
       kpi_vol: {
         title: '50ETF QVIX / HV20 / Parkinson20 怎么看',
-        body: '<p>三者都用来衡量<b>市场波动有多大 / 有多恐慌</b>（单位都是年化波动率 %，一般 12%~25% 属常态，&gt;30% 偏恐慌）：</p><p><b>1. 50ETF QVIX（看未来预期）：</b>根据上证50ETF期权价格反推的隐含波动率（类似美股 VIX 恐慌指数，替代停更的 iVIX）。抢着买期权避险时它会飙升。注：因 1.optbbs.com 上游在 2026-11-18 后停更，后续交易日已自动改用<b>上交所官方 50ETF 平值期权隐含波动率(ATM IV)</b>续接。</p><p><b>2. HV20（看过去收盘涨跌）：</b>最近 20 个交易日每天<b>收盘价涨跌幅</b>的年化标准差，反映连续收盘趋势有多颠簸，但抓不到盘中深V震荡。</p><p><b>3. Parkinson20（看过去盘中振幅）：</b>最近 20 个交易日每天<b>最高价/最低价</b>估算的年化波动率，专抓盘中冲高回落、长上下影线与日内多空博弈。</p><p><b>组合解读：</b>QVIX 远高于 HV20/Parkinson20 说明期权避险情绪重；Parkinson20 明显高于 HV20 说明盘中扫盘剧烈；三者齐降到低位常对应变盘前的安静期。</p>'
+        body: '<p>三者都用来衡量<b>市场波动有多大 / 有多恐慌</b>（单位都是年化波动率 %，一般 12%~25% 属常态，&gt;30% 偏恐慌）：</p><p><b>1. 50ETF QVIX（看未来预期）：</b>固定采用<b>上交所官方 50ETF 近次月平值期权隐含波动率 (ATM IV)</b> 连续十年口径，反映期权市场的恐慌溢价（替代停更的 iVIX）。抢着买期权避险时它会飙升。</p><p><b>2. HV20（看过去收盘涨跌）：</b>最近 20 个交易日每天<b>收盘价涨跌幅</b>的年化标准差，反映连续收盘趋势有多颠簸，但抓不到盘中深V震荡。</p><p><b>3. Parkinson20（看过去盘中振幅）：</b>最近 20 个交易日每天<b>最高价/最低价</b>估算的年化波动率，专抓盘中冲高回落、长上下影线与日内多空博弈。</p><p><b>组合解读：</b>QVIX 远高于 HV20/Parkinson20 说明期权避险情绪重；Parkinson20 明显高于 HV20 说明盘中扫盘剧烈；三者齐降到低位常对应变盘前的安静期。</p>'
       },
       sec1: {
         title: '1. ETF IOPV 折溢价、主动买卖与持有人结构',
@@ -2376,7 +2362,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       },
       sec2: {
         title: '2. 中国版 VIX 与宽基滚动波动率',
-        body: '<p>将 50ETF 期权隐含波动率（QVIX，1.optbbs.com 2026-11-18 停更后自动用上交所官方 50ETF 期权平值 IV 续接）与 6 只宽基 ETF 的 <b>HV20</b>（近20日收盘对数收益年化波动率）、<b>Parkinson20</b>（近20日每日最高/最低极值年化波动率）叠加展示，支持 1月~10年 时间轴拉伸。</p><p><b>怎么理解区别：</b>QVIX 反映期权市场对<b>未来</b>的恐慌溢价；HV20 只看最近 20 天<b>收盘价</b>有多颠簸；Parkinson20 只看最近 20 天<b>盘中最高/最低振幅</b>有多猛（收盘平盘但盘中剧震时 Parkinson20 会明显高于 HV20）。</p><p>表内“日内Parkinson”只用今天从开盘以来的高低点估算，盘初会偏低，收盘后才是完整日频口径。</p>'
+        body: '<p>固定采用<b>上交所官方 50ETF 期权近次月平值隐含波动率(ATM IV)</b>作为十年连续波动率基准，并与 6 只宽基 ETF 的 <b>HV20</b>（近20日收盘对数收益年化波动率）、<b>Parkinson20</b>（近20日每日最高/最低极值年化波动率）叠加展示，支持 1月~10年 时间轴拉伸。</p><p><b>怎么理解区别：</b>QVIX 反映期权市场对<b>未来</b>的恐慌溢价；HV20 只看最近 20 天<b>收盘价</b>有多颠簸；Parkinson20 只看最近 20 天<b>盘中最高/最低振幅</b>有多猛（收盘平盘但盘中剧震时 Parkinson20 会明显高于 HV20）。</p><p>表内“日内Parkinson”只用今天从开盘以来的高低点估算，盘初会偏低，收盘后才是完整日频口径。</p>'
       },
       sec3: {
         title: '3. 北向日频代理（海外中国ETF + 港交所盘后）',
@@ -2417,10 +2403,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.addEventListener('click', (e) => {
       const btn = e.target.closest('.info-btn');
       if (btn) {
+        e.preventDefault();
         e.stopPropagation();
-        openInfo(btn.dataset.info);
+        if (btn.dataset.info) openInfo(btn.dataset.info);
       }
-    });
+    }, true);
 
     const RANGE_OPTS = [
       { id: '1m', label: '1月', days: 22 },
@@ -2461,6 +2448,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const titleEl = document.getElementById('trendModalTitle');
       const subEl = document.getElementById('trendModalSub');
       const subBtnsEl = document.getElementById('trendSubBtns');
+      const infoBtn = document.getElementById('trendModalInfoBtn');
+      if (infoBtn) {
+        const hasInfo = Boolean(INFO_TEXTS[activeTrendKey]);
+        infoBtn.dataset.info = hasInfo ? activeTrendKey : '';
+        infoBtn.classList.toggle('hidden', !hasInfo);
+      }
       subBtnsEl.innerHTML = '';
 
       let rangeOpts = RANGE_OPTS;
@@ -2748,6 +2741,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             ]
           };
         }
+      } else if (activeTrendKey === 'kpi_vol') {
+        titleEl.textContent = '50ETF QVIX (SSE ATM IV) 与宽基滚动波动率 — 历史趋势';
+        subEl.textContent = '固定单一数据源：上交所 50ETF 近次月平值期权隐含波动率(ATM IV) vs 6只宽基ETF均值 HV20 / Parkinson20';
+        const qArr = (DATA.qvix && DATA.qvix.history) || [];
+        const rollArr = (DATA.vol_history && DATA.vol_history.avg) || [];
+        const qMap = Object.fromEntries(qArr.map(x => [x[0], x[1]]));
+        const rMap = Object.fromEntries(rollArr.map(x => [x[0], [x[1], x[2]]]));
+        const dates = Array.from(new Set([...qArr.map(x => x[0]), ...rollArr.map(x => x[0])])).sort();
+        if (dates.length) {
+          const opt = rangeOpts.find(o => o.id === activeTrendRange) || rangeOpts[2];
+          const startPct = calcZoomStartPct(dates.length, opt.days);
+          option = {
+            animation: false,
+            tooltip: { trigger: 'axis' },
+            legend: { top: 0, textStyle: { color: '#cbd5e1', fontSize: 10 } },
+            grid: { left: 42, right: 16, top: 28, bottom: 48 },
+            xAxis: { type: 'category', data: dates, axisLabel: { color: '#94a3b8', fontSize: 10 } },
+            yAxis: { type: 'value', scale: true, axisLabel: { color: '#94a3b8', fontSize: 10, formatter: '{value}%' }, splitLine: { lineStyle: { color: '#1e293b' } } },
+            dataZoom: [{ type: 'inside', start: startPct, end: 100 }, { type: 'slider', bottom: 4, height: 20, start: startPct, end: 100, textStyle: { color: '#94a3b8', fontSize: 10 } }],
+            series: [
+              { name: '50ETF QVIX (SSE ATM IV)', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => qMap[d] ?? null), lineStyle: { color: '#fb7185', width: 1.8 } },
+              { name: '宽基均值 HV20', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => rMap[d] ? rMap[d][0] : null), lineStyle: { color: '#38bdf8', width: 1.5 } },
+              { name: '宽基均值 Parkinson20', type: 'line', showSymbol: false, connectNulls: true, data: dates.map(d => rMap[d] ? rMap[d][1] : null), lineStyle: { color: '#fbbf24', width: 1.3, type: 'dashed' } }
+            ]
+          };
+        }
       }
 
       if (option) {
@@ -2784,7 +2803,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         { title: '宽基平均折溢价', val: s.avg_spread_bps !== null ? `${s.avg_spread_bps} bp` : '--', sub: `宽基 ${s.broad_etf_turnover_yi} 亿 · 趋势 ↗`, color: cls(s.avg_spread_bps), info: 'kpi_spread', trendKey: 'kpi_spread', trendRange: '3m', accent: 'border-slate-800 hover:border-indigo-400/70' },
         { title: '场内货基成交', val: `${s.money_etf_turnover_yi}亿`, sub: '蓄水池资金 · 点击看趋势 ↗', color: 'text-indigo-400', info: 'kpi_money', trendKey: 'kpi_money', trendRange: '1y', accent: 'border-slate-800 hover:border-indigo-400/70' },
         { title: '港股中国ETF实时', val: fmtPct(s.hk_overseas_avg_pct), sub: `美股隔夜 ${fmtPct(s.us_overseas_avg_pct)} · 趋势 ↗`, color: cls(s.hk_overseas_avg_pct), info: 'kpi_overseas', trendKey: 'kpi_overseas', trendRange: '1y', accent: 'border-slate-800 hover:border-indigo-400/70' },
-        { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: qvixSub, color: 'text-rose-400', info: 'kpi_vol', trendKey: null, accent: 'border-slate-800' },
+        { title: 'QVIX / 宽基HV20', val: `${qvixText} / ${hv20Text}`, sub: `${qvixSub} · 趋势 ↗`, color: 'text-rose-400', info: 'kpi_vol', trendKey: 'kpi_vol', trendRange: '1y', accent: 'border-slate-800 hover:border-indigo-400/70' },
       ];
       document.getElementById('kpiCards').innerHTML = kpiDefs.map(c => `
         <div ${c.trendKey ? `data-trend="${c.trendKey}" data-range="${c.trendRange}"` : ''} class="kpi-card relative bg-slate-900 border ${c.accent} ${c.trendKey ? 'cursor-pointer transition' : ''} rounded-xl p-3.5">
@@ -2795,7 +2814,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
       `).join('');
       document.querySelectorAll('#kpiCards .kpi-card[data-trend]').forEach(el => {
-        el.onclick = () => openTrendModal(el.dataset.trend, el.dataset.range || '1y');
+        el.onclick = (e) => {
+          if (e.target.closest('.info-btn, a, button')) return;
+          openTrendModal(el.dataset.trend, el.dataset.range || '1y');
+        };
       });
     };
     renderKpis();
@@ -3350,7 +3372,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     `;
 
     document.querySelectorAll('#macroGrid .macro-card[data-macro-trend]').forEach(el => {
-      el.onclick = () => openTrendModal(el.dataset.macroTrend, el.dataset.range || '1y');
+      el.onclick = (e) => {
+        if (e.target.closest('.info-btn, a, button')) return;
+        openTrendModal(el.dataset.macroTrend, el.dataset.range || '1y');
+      };
     });
 
     // 通用趋势弹窗事件绑定
